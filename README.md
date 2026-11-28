@@ -131,6 +131,8 @@ Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下
 
 最終字幕格式 (`06GeminiOCR_merged/<part>/<n>/<start>_<end>_frames.txt`)：每行 `起始格-結束格: 字幕`。
 
+**STT 路徑的字幕 OCR** (`01frames_crop/STT_check/subtitle_ocr.py`)：讀 `part_videos` 的全幅片段下方字幕條 (每 0.5 秒一格，GPU 解碼 + EasyOCR)，分辨字幕與標題 (同一畫面裡字比較大的那行、字高 ≥ `TITLE_MIN_H`、或同樣文字連續出現 ≥ `TITLE_MIN_SEC` 秒都算標題；少於 4 個字的地點標籤丟掉)，把字幕寫成跟 `context_breeze` 相同格式的 `STT_check/output/<part>/<n>/<start>_<end>.csv` (start, end, text，秒)，標題另存 `_title.csv`，用來輔助修正 STT。
+
 ### Phase4：手語員關鍵點 (`Phase4-Keypoint/`)
 
 | 順序 | 程式 | 做什麼 | 輸出 (`Keypoint_output/`) |
