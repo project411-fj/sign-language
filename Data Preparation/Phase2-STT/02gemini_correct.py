@@ -28,7 +28,7 @@ INPUT_ROOT = Path("Data Preparation/Phase2-STT/context_breeze")            # 01v
 OUTPUT_ROOT = Path("Data Preparation/Phase2-STT/context_breeze_gemini")    # 修正後的輸出
 
 MODEL_NAME = "gemini-3.5-flash-lite"
-N_PER_REQUEST = 1      # 一次請求送幾個 <n> (一個 <n> 大約 450 句、6,500 字)
+N_PER_REQUEST = 2      # 一次請求送幾個 <n> (一個 <n> 大約 450 句、6,500 字)
 MAX_RETRY = 3          # 單一請求失敗時最多重試幾次 (都失敗就切成兩半重送)
 MAX_MISSING = 0.05     # Gemini 漏回超過這個比例的句子，就當作這次失敗，切成兩半重送
 MIN_SPLIT = 20         # 句子少於這個數就不再切半 (失敗的檔案下次執行重做)
@@ -36,7 +36,7 @@ SLEEP_BETWEEN = 1.0    # 每次請求之間停幾秒
 MIN_SIMILARITY = 0.5   # 修正後跟原句的相似度 (0~1) 低於這個，就當作 Gemini 改太多，保留原句
 
 # 影片的主題、會出現的人名 / 地名 / 專有名詞，寫在這裡可以幫 Gemini 改對 (可以留空)
-TOPIC = "台灣的電視新聞與政見辯論會"   # 可以留空 (留空就不告訴 Gemini 主題)
+TOPIC = ""   # 可以留空 (留空就不告訴 Gemini 主題)
 TERMS = ""             # 例如 "盧秀燕、臺中市、公辦電視政見辯論會"
 
 PROMPT = """你會收到語音辨識 (STT) 的逐句結果{topic}。
