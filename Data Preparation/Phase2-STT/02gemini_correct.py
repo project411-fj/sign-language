@@ -5,6 +5,10 @@
       欄位 start, end, text, original：text 是修正後的句子，original 是原本的句子 (方便對照)；
       start、end 不變，句子數不變，所以 Phase5 STT/ 的程式可以直接讀 (把 STT_DIR 改成 context_breeze_gemini)。
 
+如果有 Phase3 STT_check/subtitle_ocr.py 讀出的畫面字幕 (OCR_ROOT/<part>/<n>/<start>_<end>.csv)，
+同一個片段、同一段時間的字幕會一起附上當參考：字幕是電視台打好的字，人名、地名、專有名詞通常是對的，
+Gemini 可以照字幕的寫法修正 STT 的同音錯字 (只參考，不會把字幕的內容整句搬過來)。沒有字幕的片段照舊只看上下文。
+
 一次請求送 N_PER_REQUEST 個 <n> (一支影片 = 一個 <n>，裡面所有片段的句子依時間順序排好一起送)，
 Gemini 看得到整支影片的上下文。一次送太多、Gemini 失敗或漏回太多句時，會自動把這次的句子切成兩半重送。
 
@@ -26,6 +30,9 @@ API_KEY = ""          # 在這裡貼上 Gemini API key；留空就讀環境變�
 
 INPUT_ROOT = Path("Data Preparation/Phase2-STT/context_breeze")            # 01voice.py 的輸出
 OUTPUT_ROOT = Path("Data Preparation/Phase2-STT/context_breeze_gemini")    # 修正後的輸出
+OCR_ROOT = Path("Data Preparation/Phase3-OCR/01frames_crop/STT_check/output")   # 畫面字幕 (subtitle_ocr.py 的輸出)
+USE_OCR = True         # False：不附字幕，只靠上下文修正
+OCR_MARGIN = 3.0       # 附上 STT 句子前後多少秒內的字幕 (字幕跟語音的時間不一定對齊)
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 N_PER_REQUEST = 2      # 一次請求送幾個 <n> (一個 <n> 大約 450 句、6,500 字)
@@ -42,6 +49,13 @@ TERMS = ""             # 例如 "盧秀燕、臺中市、公辦電視政見辯�
 PROMPT = """你會收到語音辨識 (STT) 的逐句結果{topic}。
 句子依片段分組，同一支影片的片段依時間順序排列，每句有編號，順序就是說話的順序。
 語音辨識常把字聽成同音或近音的錯字，請只修正這類錯字，輸出正確的繁體中文 (台灣用字)。
+每句前面的 [開始~結束] 是這句在片段裡的時間 (秒)。
+有些片段附了「畫面字幕」(電視畫面上的字幕，用 OCR 讀出來的，也有時間)，請拿來當參考：
+- 字幕的用字通常是對的，特別是人名、地名、專有名詞；STT 的句子跟同一時間的字幕明顯是同一段話、
+  而且只差在同音或近音字時，照字幕的寫法改
+- 字幕不一定是逐字稿 (可能是摘要、日期字卡)，OCR 也可能讀錯；對不上的地方不要照字幕改
+- 不要把字幕裡有、STT 句子裡沒有的字詞加進去
+- 回傳的只有 STT 句子 (修正後)，不要回傳字幕
 規則：
 - 只改錯字與簡體字；不要改寫句子、不要換成同義詞、不要補字或刪字、不要加標點
 - 不確定的地方保持原樣
@@ -64,15 +78,30 @@ client = genai.Client(api_key=API_KEY or None)   # API_KEY 留空 → 讀環境�
 
 
 # ---------------------------------------------------------------- Gemini
+def ocr_lines(clip, items):
+    """這次請求裡這個片段的句子時間範圍 (前後多 OCR_MARGIN 秒) 內的畫面字幕 → ["[開始~結束] 字幕", ...]。"""
+    subs = SUBTITLES.get(clip, [])
+    if not subs:
+        return []
+    times = [(s, e) for c, s, e, _ in items if c == clip]
+    lo, hi = min(s for s, _ in times) - OCR_MARGIN, max(e for _, e in times) + OCR_MARGIN
+    return [f"[{s:.1f}~{e:.1f}] {t}" for s, e, t in subs if e >= lo and s <= hi]
+
+
 def ask_gemini(items):
-    """items = [(片段名稱, 句子), ...] (依順序) → ({編號(從 1 開始): 修正後的句子}, usage)。"""
+    """items = [(片段名稱, 開始秒, 結束秒, 句子), ...] (依順序) → ({編號(從 1 開始): 修正後的句子}, usage)。"""
     terms = f"- 這些專有名詞請用這個寫法：{TERMS}\n" if TERMS.strip() else ""
     lines, current = [], None
-    for i, (clip, text) in enumerate(items, start=1):
-        if clip != current:                       # 換片段就加一個標題
+    for i, (clip, start, end, text) in enumerate(items, start=1):
+        if clip != current:                       # 換片段就加一個標題，有字幕就附在標題下面
             lines.append(f"【片段 {clip}】")
+            ref = ocr_lines(clip, items)
+            if ref:
+                lines.append("畫面字幕 (參考，不用回傳)：")
+                lines += [f"  {r}" for r in ref]
+                lines.append("STT 句子：")
             current = clip
-        lines.append(f"{i}. {text}")
+        lines.append(f"{i}. [{start:.1f}~{end:.1f}] {text}")
     response = client.models.generate_content(
         model=MODEL_NAME,
         contents=[PROMPT.format(topic=f"，內容是{TOPIC.strip()}" if TOPIC.strip() else "", terms=terms),
@@ -115,6 +144,21 @@ def correct(items, stats, label):
 
 
 # ---------------------------------------------------------------- 檔案
+SUBTITLES = {}   # 片段名稱 (part/n/start_end) → [(開始秒, 結束秒, 字幕), ...]
+
+
+def load_subtitles(part, n, stem):
+    """讀這個片段的畫面字幕 (沒有就是空的)，存到 SUBTITLES。回傳字幕句數。"""
+    clip = f"{part}/{n}/{stem}"
+    path = OCR_ROOT / part / n / f"{stem}.csv"
+    SUBTITLES[clip] = []
+    if USE_OCR and path.exists():
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            SUBTITLES[clip] = [(float(r["start"]), float(r["end"]), r["text"].strip())
+                               for r in csv.DictReader(f) if (r.get("text") or "").strip()]
+    return len(SUBTITLES[clip])
+
+
 def read_rows(path):
     with path.open(encoding="utf-8-sig", newline="") as f:
         return [{"start": r["start"], "end": r["end"], "text": (r.get("text") or "").strip()} for r in csv.DictReader(f)]
@@ -161,17 +205,20 @@ def run_part(part, stats):
         label = f"part {part} <n> {'、'.join(chunk)}"
         # 這次要送的所有句子 (依 <n>、片段、句子順序)
         tables, items, where = {}, [], []         # where[j] = (檔案, 第幾列)
+        with_ocr = 0
         for n in chunk:
             for src in groups[n]:
+                with_ocr += load_subtitles(part, n, src.stem) > 0
                 rows = read_rows(src)
                 for r in rows:
                     r["original"] = r["text"]
                 tables[src] = rows
                 for i, r in enumerate(rows):
                     if r["text"]:
-                        items.append((f"{part}/{n}/{src.stem}", r["text"]))
+                        items.append((f"{part}/{n}/{src.stem}", float(r["start"]), float(r["end"]), r["text"]))
                         where.append((src, i))
-        print(f"[{min(k + N_PER_REQUEST, len(ns))}/{len(ns)}] {label}：{len(tables)} 個檔案、{len(items)} 句", flush=True)
+        print(f"[{min(k + N_PER_REQUEST, len(ns))}/{len(ns)}] {label}：{len(tables)} 個檔案 ({with_ocr} 個有畫面字幕)、{len(items)} 句", flush=True)
+        stats["with_ocr"] += with_ocr
 
         news = correct(items, stats, label) if items else []
         failed_files = set()
@@ -199,7 +246,9 @@ def main():
     if not parts:
         print("沒有輸入 part")
         return
-    stats = {"requests": 0, "missing": 0, "in": 0, "out": 0, "sentences": 0, "changed": 0, "rejected": [], "failed": []}
+    if USE_OCR and not OCR_ROOT.is_dir():
+        print(f"注意：找不到畫面字幕資料夾 {OCR_ROOT}，這次只靠上下文修正 (要用字幕請先跑 Phase3 STT_check/subtitle_ocr.py)")
+    stats = {"requests": 0, "missing": 0, "with_ocr": 0, "in": 0, "out": 0, "sentences": 0, "changed": 0, "rejected": [], "failed": []}
     for part in parts:
         if not (INPUT_ROOT / part).is_dir():
             print(f"part {part}：找不到 {INPUT_ROOT / part}，跳過")
@@ -207,7 +256,8 @@ def main():
         run_part(part, stats)
 
     print("\n--- 結果 ---")
-    print(f"送出 {stats['sentences']} 句 (請求 {stats['requests']} 次)，修改了 {stats['changed']} 句")
+    print(f"送出 {stats['sentences']} 句 (請求 {stats['requests']} 次)，修改了 {stats['changed']} 句；"
+          f"{stats['with_ocr']} 個片段有附畫面字幕")
     if stats["missing"]:
         print(f"Gemini 漏回 {stats['missing']} 句 (保留原句)")
     print(f"輸入 Token: {stats['in']}，輸出 Token: {stats['out']}，總消耗 Token: {stats['in'] + stats['out']}")
