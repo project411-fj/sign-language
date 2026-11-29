@@ -1,4 +1,5 @@
-"""從新聞片段讀出「字幕」(不要標題)，給 Phase2 的 STT 結果當修正參考。
+"""
+從新聞片段讀出「字幕」(不要標題)，給 Phase2 的 STT 結果當修正參考。
 
 畫面下方的文字有三種，只留下字幕：
     字幕      跟著主播說話一句一句換，字比較小，可能一行或兩行          → 留下
@@ -15,7 +16,15 @@
 輸出：STT_check/output/<part>/<n>/<start>_<end>.csv         字幕 (欄位 start, end, text，單位秒，跟 context_breeze 相同)
       STT_check/output/<part>/<n>/<start>_<end>_title.csv   標題 (同樣格式，參考用)
 
-執行後輸入 part：「13」、「13,14」或「all」。已經有輸出的片段會跳過。
+      STT_check/output/pick_frames/<part>/<n>/<start>_<end>_sXX.jpg  每句字幕截一張字幕區塊的圖 (XX = 字幕 csv 的第幾句，從 00 開始)
+
+字幕的合併和過濾跟 02EasOCR 的 02merge_frames.py + 03smooth_merged.py 一樣，所以同一句字幕只會截一張圖：
+    1. 合併 (02merge)：依時間順序，跟前一格或這一句目前最常見的版本相似度 >= SAME_TEXT 就算同一句
+    2. 過濾 (03smooth)：出現不到 MIN_SEG_SEC 秒的丟掉 (OCR 雜訊)；相鄰兩句相似度 >= SAME_TEXT 再接成一句
+       (中間被短暫的雜訊隔開的同一句字幕)，文字取出現比較久的版本
+截圖取這一句裡「文字 = 最後採用的版本」那幾格的中間那一格，範圍是字幕那幾行的框 (不含標題)。
+
+執行後輸入 part：「13」、「13,14」或「all」。已經有輸出 (字幕 csv 和截圖) 的片段會跳過。
 """
 import csv
 import re
@@ -26,6 +35,7 @@ from difflib import SequenceMatcher
 from fractions import Fraction
 from pathlib import Path
 
+import cv2
 import easyocr
 import numpy as np
 from tqdm import tqdm
@@ -33,6 +43,11 @@ from tqdm import tqdm
 # ========== 設定 ==========
 INPUT_ROOT = Path("Data Preparation/videos/part_videos")
 OUTPUT_ROOT = Path(__file__).resolve().parent / "output"
+PICK_ROOT = OUTPUT_ROOT / "pick_frames"     # 字幕截圖：pick_frames/<part>/<n>/<start>_<end>_sXX.jpg
+SAVE_PICKS = True      # False：不存截圖
+PICK_PAD = 6           # 截圖時字幕框左右多留幾個像素
+PICK_PAD_Y = 1         # 上下多留幾個像素 (留太多會切到下一行標題的邊)
+JPEG_Q = 95            # 截圖的 JPEG 品質
 SKIP_EXISTING = True
 
 FFMPEG = "ffmpeg"
@@ -127,7 +142,8 @@ def lines_of(result, meta):
             continue
         ys, xs = [p[1] for p in box], [p[0] for p in box]
         boxes.append({"y": (meta["top"] + (min(ys) + max(ys)) / 2) / meta["frame_h"],
-                      "h": (max(ys) - min(ys)) / meta["frame_h"], "x": min(xs), "text": text})
+                      "h": (max(ys) - min(ys)) / meta["frame_h"], "x": min(xs), "text": text,
+                      "px": (min(xs), min(ys), max(xs), max(ys))})        # 在字幕條畫面裡的像素框
     boxes.sort(key=lambda b: b["y"])
     lines = []
     for b in boxes:
@@ -140,6 +156,8 @@ def lines_of(result, meta):
     for line in lines:
         line["text"] = " ".join(p["text"] for p in sorted(line["parts"], key=lambda p: p["x"]))
         line["x"] = min(p["x"] for p in line["parts"])
+        line["px"] = (min(p["px"][0] for p in line["parts"]), min(p["px"][1] for p in line["parts"]),
+                      max(p["px"][2] for p in line["parts"]), max(p["px"][3] for p in line["parts"]))
         del line["parts"]
     return [l for l in lines if len(CJK.findall(l["text"])) >= MIN_CHARS and l["h"] >= MIN_LINE_H]
 
@@ -174,22 +192,43 @@ def mark_titles(samples, sample_sec):
 
 
 def segments(texts, times, end_time):
-    """每格的文字 (None = 沒有) → [(開始秒, 結束秒, 文字), ...]：相鄰而且相似的格合併，文字取出現最多次的版本。"""
+    """每格的文字 (None = 沒有) → [(開始秒, 結束秒, 文字, 截圖用的格), ...]。
+    1. 合併 (跟 02merge_frames.py 一樣)：跟前一格或這一句目前最常見的版本相似度 >= SAME_TEXT 就算同一句
+    2. 過濾 (跟 03smooth_merged.py 一樣)：太短的丟掉；相鄰兩句相似度 >= SAME_TEXT 再接成一句，文字取出現比較久的版本"""
     segs = []
     for i, text in enumerate(texts):
         if text is None:
             continue
-        if segs and segs[-1]["last"] == i - 1 and similar(text, segs[-1]["prev"]) >= SAME_TEXT:
-            segs[-1]["last"], segs[-1]["prev"] = i, text
-            segs[-1]["count"][text] += 1
+        if segs:
+            seg = segs[-1]
+            common = seg["count"].most_common(1)[0][0]
+            if max(similar(text, seg["prev"]), similar(text, common)) >= SAME_TEXT:
+                seg["last"], seg["prev"] = i, text
+                seg["count"][text] += 1
+                seg["samples"].append((i, text))
+                continue
+        segs.append({"first": i, "last": i, "prev": text, "count": Counter([text]), "samples": [(i, text)]})
+
+    smoothed = []
+    for seg in segs:
+        start = times[seg["first"]]
+        end = times[seg["last"] + 1] if seg["last"] + 1 < len(times) else end_time
+        if end - start < MIN_SEG_SEC:
+            continue                                     # OCR 雜訊
+        text = seg["count"].most_common(1)[0][0]
+        if smoothed and similar(text, smoothed[-1]["text"]) >= SAME_TEXT:
+            prev = smoothed[-1]
+            if end - start > prev["end"] - prev["start"]:
+                prev["text"] = text                      # 文字取出現比較久的版本
+            prev["end"] = end
+            prev["samples"] += seg["samples"]
         else:
-            segs.append({"first": i, "last": i, "prev": text, "count": Counter([text])})
+            smoothed.append({"start": start, "end": end, "text": text, "samples": list(seg["samples"])})
+
     out = []
-    for s in segs:
-        start = times[s["first"]]
-        end = times[s["last"] + 1] if s["last"] + 1 < len(times) else end_time
-        if end - start >= MIN_SEG_SEC:
-            out.append((start, end, s["count"].most_common(1)[0][0]))
+    for seg in smoothed:
+        same = [i for i, t in seg["samples"] if t == seg["text"]] or [i for i, _ in seg["samples"]]
+        out.append((seg["start"], seg["end"], seg["text"], same[len(same) // 2]))   # 截圖取中間那一格
     return out
 
 
@@ -199,7 +238,7 @@ def write_csv(path, segs):
     with temp.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["start", "end", "text"])
-        for s, e, t in segs:
+        for s, e, t, *_ in segs:
             writer.writerow([f"{s:.3f}", f"{e:.3f}", t])
     temp.replace(path)
 
@@ -216,13 +255,37 @@ def list_clips(part_dir):
     return sorted(clips, key=lambda p: (int(clip_number(p)), p.stem))
 
 
-def process(reader, video, out, out_title, bar):
+def save_picks(subs, samples, bands, pick_dir, stem):
+    """每句字幕截一張圖：那一格裡字幕行 (不含標題) 的框，左右多留 PICK_PAD、上下多留 PICK_PAD_Y 像素。"""
+    for old in pick_dir.glob(f"{stem}_s*.jpg"):     # 先清掉這個片段上次的截圖
+        old.unlink()
+    pick_dir.mkdir(parents=True, exist_ok=True)
+    for j, (_, _, _, k) in enumerate(subs):
+        band = cv2.imdecode(bands[k], cv2.IMREAD_COLOR)
+        boxes = [l["px"] for l in samples[k] if not l["title"]]
+        h, w = band.shape[:2]
+        x1 = max(0, int(min(b[0] for b in boxes)) - PICK_PAD)
+        y1 = max(0, int(min(b[1] for b in boxes)) - PICK_PAD_Y)
+        x2 = min(w, int(max(b[2] for b in boxes)) + PICK_PAD)
+        y2 = min(h, int(max(b[3] for b in boxes)) + PICK_PAD_Y)
+        top, bottom = min(b[1] for b in boxes), max(b[3] for b in boxes)
+        for l in samples[k]:                         # 多留的邊不要切到上下相鄰的標題
+            if l["title"] and l["px"][1] >= bottom:
+                y2 = min(y2, int(l["px"][1]))
+            elif l["title"] and l["px"][3] <= top:
+                y1 = max(y1, int(l["px"][3]) + 1)
+        cv2.imwrite(str(pick_dir / f"{stem}_s{j:02d}.jpg"), band[y1:y2, x1:x2], [cv2.IMWRITE_JPEG_QUALITY, JPEG_Q])
+
+
+def process(reader, video, out, out_title, pick_dir, bar):
     samples, times, meta = [], [], None
-    frames = []
+    frames, bands = [], []                          # bands[k] = 第 k 格的字幕條畫面 (JPEG 壓縮存著，截圖用)
 
     def flush():
-        for (m, _, _), result in zip(frames, reader.readtext_batched([f for _, _, f in frames], batch_size=BATCH)):
-            samples.append(lines_of(result, m))
+        for (m, _, f), result in zip(frames, reader.readtext_batched([f for _, _, f in frames], batch_size=BATCH)):
+            lines = lines_of(result, m)
+            samples.append(lines)
+            bands.append(cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, JPEG_Q])[1] if SAVE_PICKS and lines else None)
         frames.clear()
 
     for m, frame_no, band in read_band(video):
@@ -246,6 +309,8 @@ def process(reader, video, out, out_title, bar):
 
     subs = segments([joined(ls, False) for ls in samples], times, end_time)
     titles = segments([joined(ls, True) for ls in samples], times, end_time)
+    if SAVE_PICKS:
+        save_picks(subs, samples, bands, pick_dir, out.stem)
     write_csv(out_title, titles)
     write_csv(out, subs)                                # 字幕最後寫：有它就表示這個片段做完了
     return len(subs), len(titles)
@@ -256,6 +321,17 @@ def parse_parts(answer, root):
     if answer.lower() == "all":
         return sorted((p.name for p in root.iterdir() if p.is_dir()), key=lambda x: (len(x), x))
     return [p.strip() for p in answer.split(",") if p.strip()]
+
+
+def done(out, pick_dir, stem):
+    """這個片段做完了：字幕 csv 存在，而且 (要存截圖時) 每句字幕都有截圖。"""
+    if not out.exists():
+        return False
+    if not SAVE_PICKS:
+        return True
+    with out.open(encoding="utf-8-sig", newline="") as f:
+        n = sum(1 for _ in csv.DictReader(f))
+    return all((pick_dir / f"{stem}_s{j:02d}.jpg").exists() for j in range(n))
 
 
 def main():
@@ -269,14 +345,15 @@ def main():
         jobs = []
         for v in clips:
             out = OUTPUT_ROOT / part / clip_number(v) / f"{v.stem}.csv"
-            if not (SKIP_EXISTING and out.exists()):
-                jobs.append((v, out, out.with_name(f"{v.stem}_title.csv")))
+            pick_dir = PICK_ROOT / part / clip_number(v)
+            if not (SKIP_EXISTING and done(out, pick_dir, v.stem)):
+                jobs.append((v, out, out.with_name(f"{v.stem}_title.csv"), pick_dir))
         print(f"\npart {part}：共 {len(clips)} 個片段，{len(clips) - len(jobs)} 個已經做過 (跳過)，這次處理 {len(jobs)} 個")
         failed, n_sub, n_title = [], 0, 0
-        for k, (video, out, out_title) in enumerate(jobs, 1):
+        for k, (video, out, out_title, pick_dir) in enumerate(jobs, 1):
             with tqdm(desc=f"  [{k}/{len(jobs)}] {clip_number(video)}/{video.stem}", unit="格", leave=False) as bar:
                 try:
-                    a, b = process(reader, video, out, out_title, bar)
+                    a, b = process(reader, video, out, out_title, pick_dir, bar)
                     n_sub, n_title = n_sub + a, n_title + b
                 except Exception as exc:
                     failed.append((video, exc))
