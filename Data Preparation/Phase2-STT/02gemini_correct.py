@@ -1,13 +1,19 @@
-"""用 Gemini 修正語音轉文字 (01voice.py / Breeze) 的繁體中文錯字。
+"""用 Gemini 修正語音轉文字 (01voice.py / Breeze) 的繁體中文錯字，而且只能用畫面字幕裡的字來改。
 
 輸入：context_breeze/<part>/<n>/<start>_<end>.csv   (01voice.py 的輸出，欄位 start, end, text)
+文字庫：OCR_ROOT/<part>/<n>/<start>_<end>.csv       (Phase3 STT_check/gemini_pick_ocr.py 讀出的畫面字幕)
 輸出：context_breeze_gemini/<part>/<n>/<start>_<end>.csv
       欄位 start, end, text, original：text 是修正後的句子，original 是原本的句子 (方便對照)；
       start、end 不變，句子數不變，所以 Phase5 STT/ 的程式可以直接讀 (把 STT_DIR 改成 context_breeze_gemini)。
 
-如果有 Phase3 STT_check/subtitle_ocr.py 讀出的畫面字幕 (OCR_ROOT/<part>/<n>/<start>_<end>.csv)，
-同一個片段、同一段時間的字幕會一起附上當參考：字幕是電視台打好的字，人名、地名、專有名詞通常是對的，
-Gemini 可以照字幕的寫法修正 STT 的同音錯字 (只參考，不會把字幕的內容整句搬過來)。沒有字幕的片段照舊只看上下文。
+把 output_gemini 當成文字庫：
+    1. 每個片段的 STT 句子跟「同一個片段」的畫面字幕一起送給 Gemini。
+       Gemini 發現錯字時，只能從這個片段的字幕裡找正確的字詞取代；字幕裡找不到的就不改。
+    2. 程式再檢查一次：把 Gemini 的句子跟原句逐段比對，每一段被改掉的地方，換上去的字必須
+       連同前或後 CONTEXT 個字，原封不動出現在這個片段的字幕裡
+       (例如「首次募集」→「首次邀集」，字幕裡要有「邀集」或「次邀」)；
+       不符合的那一段還原成原本的字 (其他符合的地方照改)。只補字或只刪字的修改也還原。
+    3. 沒有字幕的片段沒有文字庫，不送給 Gemini，句子原樣寫出。
 
 一次請求送 N_PER_REQUEST 個 <n> (一支影片 = 一個 <n>，裡面所有片段的句子依時間順序排好一起送)，
 Gemini 看得到整支影片的上下文。一次送太多、Gemini 失敗或漏回太多句時，會自動把這次的句子切成兩半重送。
@@ -30,9 +36,7 @@ API_KEY = ""          # 在這裡貼上 Gemini API key；留空就讀環境變�
 
 INPUT_ROOT = Path("Data Preparation/Phase2-STT/context_breeze")            # 01voice.py 的輸出
 OUTPUT_ROOT = Path("Data Preparation/Phase2-STT/context_breeze_gemini")    # 修正後的輸出
-OCR_ROOT = Path("Data Preparation/Phase3-OCR/01frames_crop/STT_check/output")   # 畫面字幕 (subtitle_ocr.py 的輸出)
-USE_OCR = True         # False：不附字幕，只靠上下文修正
-OCR_MARGIN = 3.0       # 附上 STT 句子前後多少秒內的字幕 (字幕跟語音的時間不一定對齊)
+OCR_ROOT = Path("Data Preparation/Phase3-OCR/01frames_crop/STT_check/output_gemini")   # 文字庫 (gemini_pick_ocr.py 的輸出)
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 N_PER_REQUEST = 2      # 一次請求送幾個 <n> (一個 <n> 大約 450 句、6,500 字)
@@ -41,27 +45,24 @@ MAX_MISSING = 0.05     # Gemini 漏回超過這個比例的句子，就當作這
 MIN_SPLIT = 20         # 句子少於這個數就不再切半 (失敗的檔案下次執行重做)
 SLEEP_BETWEEN = 1.0    # 每次請求之間停幾秒
 MIN_SIMILARITY = 0.5   # 修正後跟原句的相似度 (0~1) 低於這個，就當作 Gemini 改太多，保留原句
+CONTEXT = 1            # 檢查換上去的字時，連同前後幾個字一起要在字幕裡找得到 (0 = 只看換上去的字)
 
-# 影片的主題、會出現的人名 / 地名 / 專有名詞，寫在這裡可以幫 Gemini 改對 (可以留空)
-TOPIC = ""   # 可以留空 (留空就不告訴 Gemini 主題)
-TERMS = ""             # 例如 "盧秀燕、臺中市、公辦電視政見辯論會"
+TOPIC = ""   # 影片的主題，寫了可以幫 Gemini 判斷 (可以留空)
 
 PROMPT = """你會收到語音辨識 (STT) 的逐句結果{topic}。
 句子依片段分組，同一支影片的片段依時間順序排列，每句有編號，順序就是說話的順序。
-語音辨識常把字聽成同音或近音的錯字，請只修正這類錯字，輸出正確的繁體中文 (台灣用字)。
 每句前面的 [開始~結束] 是這句在片段裡的時間 (秒)。
-有些片段附了「畫面字幕」(電視畫面上的字幕，用 OCR 讀出來的，也有時間)，請拿來當參考：
-- 字幕的用字通常是對的，特別是人名、地名、專有名詞；STT 的句子跟同一時間的字幕明顯是同一段話、
-  而且只差在同音或近音字時，照字幕的寫法改
-- 字幕不一定是逐字稿 (可能是摘要、日期字卡)，OCR 也可能讀錯；對不上的地方不要照字幕改
-- 不要把字幕裡有、STT 句子裡沒有的字詞加進去
+每個片段都附了「字幕文字庫」：這個片段電視畫面上的字幕 (用 OCR 讀出來的，也有時間)。
+
+任務：找出 STT 句子裡同音或近音的錯字，並且「只能用這個片段的字幕文字庫裡的字詞」來取代。
+- 錯字的正確寫法必須原封不動出現在同一個片段的字幕文字庫裡，才可以改；
+  字幕裡找不到正確寫法的錯字，保持原樣，不要憑自己的判斷改
+- 只取代錯字：換上去的字數跟原本的字數差不多；不要改寫句子、不要換成同義詞、不要補字或刪字、不要加標點
+- 不要把字幕裡有、STT 句子裡沒有的內容加進去；字幕可能是摘要、日期字卡，對不上的地方不要改
+- 數字、英文保持原樣；不確定的地方保持原樣
 - 回傳的只有 STT 句子 (修正後)，不要回傳字幕
-規則：
-- 只改錯字與簡體字；不要改寫句子、不要換成同義詞、不要補字或刪字、不要加標點
-- 不確定的地方保持原樣
-- 數字、英文保持原樣
-- 一句對一句：不要合併或拆開句子，每個編號都要回傳一次
-{terms}
+- 一句對一句：不要合併或拆開句子，每個編號都要回傳一次 (沒改的句子也要原樣回傳)
+
 回傳 JSON 陣列，每句一個物件：{{"index": 編號, "text": 修正後的句子}}"""
 
 RESPONSE_SCHEMA = {
@@ -76,36 +77,25 @@ RESPONSE_SCHEMA = {
 
 client = genai.Client(api_key=API_KEY or None)   # API_KEY 留空 → 讀環境變數 GEMINI_API_KEY
 
+SUBTITLES = {}   # 片段名稱 (part/n/start_end) → [(開始秒, 結束秒, 字幕), ...]
+LEXICON = {}     # 片段名稱 → 這個片段所有字幕接起來 (去掉空白)，用來檢查換上去的字
+
 
 # ---------------------------------------------------------------- Gemini
-def ocr_lines(clip, items):
-    """這次請求裡這個片段的句子時間範圍 (前後多 OCR_MARGIN 秒) 內的畫面字幕 → ["[開始~結束] 字幕", ...]。"""
-    subs = SUBTITLES.get(clip, [])
-    if not subs:
-        return []
-    times = [(s, e) for c, s, e, _ in items if c == clip]
-    lo, hi = min(s for s, _ in times) - OCR_MARGIN, max(e for _, e in times) + OCR_MARGIN
-    return [f"[{s:.1f}~{e:.1f}] {t}" for s, e, t in subs if e >= lo and s <= hi]
-
-
 def ask_gemini(items):
     """items = [(片段名稱, 開始秒, 結束秒, 句子), ...] (依順序) → ({編號(從 1 開始): 修正後的句子}, usage)。"""
-    terms = f"- 這些專有名詞請用這個寫法：{TERMS}\n" if TERMS.strip() else ""
     lines, current = [], None
     for i, (clip, start, end, text) in enumerate(items, start=1):
-        if clip != current:                       # 換片段就加一個標題，有字幕就附在標題下面
+        if clip != current:                       # 換片段：加標題和這個片段的字幕文字庫
             lines.append(f"【片段 {clip}】")
-            ref = ocr_lines(clip, items)
-            if ref:
-                lines.append("畫面字幕 (參考，不用回傳)：")
-                lines += [f"  {r}" for r in ref]
-                lines.append("STT 句子：")
+            lines.append("字幕文字庫：")
+            lines += [f"  [{s:.1f}~{e:.1f}] {t}" for s, e, t in SUBTITLES[clip]]
+            lines.append("STT 句子：")
             current = clip
         lines.append(f"{i}. [{start:.1f}~{end:.1f}] {text}")
     response = client.models.generate_content(
         model=MODEL_NAME,
-        contents=[PROMPT.format(topic=f"，內容是{TOPIC.strip()}" if TOPIC.strip() else "", terms=terms),
-                  "\n".join(lines)],
+        contents=[PROMPT.format(topic=f"，內容是{TOPIC.strip()}" if TOPIC.strip() else ""), "\n".join(lines)],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=RESPONSE_SCHEMA,
@@ -143,20 +133,49 @@ def correct(items, stats, label):
     return correct(items[:half], stats, label) + correct(items[half:], stats, label)
 
 
+def in_lexicon(new, j1, j2, lexicon):
+    """new[j1:j2] 換上去的字，連同前一個或後一個字 (CONTEXT 個) 一起出現在文字庫裡才算數，
+    避免單一個字剛好在字幕別處出現就被採用 (例如「焰」要以「焰火」或「日焰」出現)。"""
+    part = new[j1:j2].replace(" ", "")
+    if not part:
+        return False
+    left = new[max(0, j1 - CONTEXT):j1].replace(" ", "")
+    right = new[j2:j2 + CONTEXT].replace(" ", "")
+    if not left and not right:                    # 整句都換掉了：整段要在文字庫裡
+        return part in lexicon
+    return (left + part in lexicon if left else False) or (part + right in lexicon if right else False)
+
+
+def restrict(original, new, lexicon):
+    """只留下「用文字庫裡的字取代」的修改，其他修改還原成原句的字。
+    回傳 (結果句子, 採用的修改 [(原字, 新字)], 還原的修改 [(原字, 新字)])。"""
+    out, kept, reverted = [], [], []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, original, new, autojunk=False).get_opcodes():
+        old_part, new_part = original[i1:i2], new[j1:j2]
+        if tag == "equal":
+            out.append(old_part)
+        elif tag == "replace" and in_lexicon(new, j1, j2, lexicon):
+            out.append(new_part)                  # 取代，而且換上去的字在字幕裡：採用
+            kept.append((old_part, new_part))
+        else:
+            out.append(old_part)                  # 字幕裡沒有、或只是補字 / 刪字：還原
+            reverted.append((old_part, new_part))
+    return "".join(out), kept, reverted
+
+
 # ---------------------------------------------------------------- 檔案
-SUBTITLES = {}   # 片段名稱 (part/n/start_end) → [(開始秒, 結束秒, 字幕), ...]
-
-
 def load_subtitles(part, n, stem):
-    """讀這個片段的畫面字幕 (沒有就是空的)，存到 SUBTITLES。回傳字幕句數。"""
+    """讀這個片段的畫面字幕 (沒有就是空的)，存到 SUBTITLES / LEXICON。回傳字幕句數。"""
     clip = f"{part}/{n}/{stem}"
     path = OCR_ROOT / part / n / f"{stem}.csv"
-    SUBTITLES[clip] = []
-    if USE_OCR and path.exists():
+    subs = []
+    if path.exists():
         with path.open(encoding="utf-8-sig", newline="") as f:
-            SUBTITLES[clip] = [(float(r["start"]), float(r["end"]), r["text"].strip())
-                               for r in csv.DictReader(f) if (r.get("text") or "").strip()]
-    return len(SUBTITLES[clip])
+            subs = [(float(r["start"]), float(r["end"]), r["text"].strip())
+                    for r in csv.DictReader(f) if (r.get("text") or "").strip()]
+    SUBTITLES[clip] = subs
+    LEXICON[clip] = "\n".join(t.replace(" ", "") for _, _, t in subs)
+    return len(subs)
 
 
 def read_rows(path):
@@ -203,36 +222,46 @@ def run_part(part, stats):
     for k in range(0, len(ns), N_PER_REQUEST):
         chunk = ns[k:k + N_PER_REQUEST]
         label = f"part {part} <n> {'、'.join(chunk)}"
-        # 這次要送的所有句子 (依 <n>、片段、句子順序)
-        tables, items, where = {}, [], []         # where[j] = (檔案, 第幾列)
+        # 這次要送的句子 (依 <n>、片段、句子順序)；沒有字幕的片段沒有文字庫，不送
+        tables, items, where = {}, [], []         # where[j] = (檔案, 第幾列, 片段名稱)
         with_ocr = 0
         for n in chunk:
             for src in groups[n]:
-                with_ocr += load_subtitles(part, n, src.stem) > 0
+                clip = f"{part}/{n}/{src.stem}"
+                has_ocr = load_subtitles(part, n, src.stem) > 0
+                with_ocr += has_ocr
                 rows = read_rows(src)
                 for r in rows:
                     r["original"] = r["text"]
                 tables[src] = rows
+                if not has_ocr:
+                    continue
                 for i, r in enumerate(rows):
                     if r["text"]:
-                        items.append((f"{part}/{n}/{src.stem}", float(r["start"]), float(r["end"]), r["text"]))
-                        where.append((src, i))
-        print(f"[{min(k + N_PER_REQUEST, len(ns))}/{len(ns)}] {label}：{len(tables)} 個檔案 ({with_ocr} 個有畫面字幕)、{len(items)} 句", flush=True)
+                        items.append((clip, float(r["start"]), float(r["end"]), r["text"]))
+                        where.append((src, i, clip))
+        print(f"[{min(k + N_PER_REQUEST, len(ns))}/{len(ns)}] {label}：{len(tables)} 個檔案 "
+              f"({with_ocr} 個有字幕文字庫)、送出 {len(items)} 句", flush=True)
         stats["with_ocr"] += with_ocr
+        stats["no_ocr"] += len(tables) - with_ocr
 
         news = correct(items, stats, label) if items else []
         failed_files = set()
-        for (src, i), new in zip(where, news):
+        for (src, i, clip), new in zip(where, news):
             rows = tables[src]
+            name = f"{part}/{src.parent.name}/{src.name}"
             if new is False:
                 failed_files.add(src)                 # 請求失敗：這個檔案不寫出，下次重做
             elif not new:
                 stats["missing"] += 1                 # Gemini 漏回這句：保留原句
             elif similarity(new, rows[i]["original"]) < MIN_SIMILARITY:
-                stats["rejected"].append((f"{part}/{src.parent.name}/{src.name}", rows[i]["original"], new))
+                stats["rejected"].append((name, rows[i]["original"], new))
             else:
-                rows[i]["text"] = new
-                stats["changed"] += new != rows[i]["original"]
+                text, kept, reverted = restrict(rows[i]["original"], new, LEXICON[clip])
+                rows[i]["text"] = text
+                stats["changed"] += text != rows[i]["original"]
+                stats["kept"] += len(kept)
+                stats["reverted"] += [(name, old, nw) for old, nw in reverted]
         stats["sentences"] += len(items)
         for src, rows in tables.items():
             if src in failed_files:
@@ -246,9 +275,11 @@ def main():
     if not parts:
         print("沒有輸入 part")
         return
-    if USE_OCR and not OCR_ROOT.is_dir():
-        print(f"注意：找不到畫面字幕資料夾 {OCR_ROOT}，這次只靠上下文修正 (要用字幕請先跑 Phase3 STT_check/subtitle_ocr.py)")
-    stats = {"requests": 0, "missing": 0, "with_ocr": 0, "in": 0, "out": 0, "sentences": 0, "changed": 0, "rejected": [], "failed": []}
+    if not OCR_ROOT.is_dir():
+        print(f"找不到字幕文字庫 {OCR_ROOT}，請先跑 Phase3 STT_check/subtitle_ocr.py 和 gemini_pick_ocr.py")
+        return
+    stats = {"requests": 0, "missing": 0, "with_ocr": 0, "no_ocr": 0, "in": 0, "out": 0, "sentences": 0,
+             "changed": 0, "kept": 0, "reverted": [], "rejected": [], "failed": []}
     for part in parts:
         if not (INPUT_ROOT / part).is_dir():
             print(f"part {part}：找不到 {INPUT_ROOT / part}，跳過")
@@ -256,11 +287,18 @@ def main():
         run_part(part, stats)
 
     print("\n--- 結果 ---")
-    print(f"送出 {stats['sentences']} 句 (請求 {stats['requests']} 次)，修改了 {stats['changed']} 句；"
-          f"{stats['with_ocr']} 個片段有附畫面字幕")
+    print(f"{stats['with_ocr']} 個片段有字幕文字庫；{stats['no_ocr']} 個片段沒有 (句子原樣寫出)")
+    print(f"送出 {stats['sentences']} 句 (請求 {stats['requests']} 次)，修改了 {stats['changed']} 句 "
+          f"(採用 {stats['kept']} 處修改)")
     if stats["missing"]:
         print(f"Gemini 漏回 {stats['missing']} 句 (保留原句)")
     print(f"輸入 Token: {stats['in']}，輸出 Token: {stats['out']}，總消耗 Token: {stats['in'] + stats['out']}")
+    if stats["reverted"]:
+        print(f"\n有 {len(stats['reverted'])} 處修改用的字不在字幕文字庫裡，已還原：")
+        for name, old, new in stats["reverted"][:20]:
+            print(f"  {name}：「{old}」→「{new}」")
+        if len(stats["reverted"]) > 20:
+            print(f"  ...還有 {len(stats['reverted']) - 20} 處")
     if stats["rejected"]:
         print(f"\n有 {len(stats['rejected'])} 句 Gemini 改太多 (相似度 < {MIN_SIMILARITY})，保留原句：")
         for name, old, new in stats["rejected"][:20]:
