@@ -131,7 +131,9 @@ Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下
 
 最終字幕格式 (`06GeminiOCR_merged/<part>/<n>/<start>_<end>_frames.txt`)：每行 `起始格-結束格: 字幕`。
 
-**STT 路徑的字幕 OCR** (`01frames_crop/STT_check/subtitle_ocr.py`)：讀 `part_videos` 的全幅片段下方字幕條 (每 0.5 秒一格，GPU 解碼 + EasyOCR)，分辨字幕與標題 (同一畫面裡字比較大的那行、字高 ≥ `TITLE_MIN_H`、或同樣文字連續出現 ≥ `TITLE_MIN_SEC` 秒都算標題；少於 4 個字的地點標籤丟掉)，把字幕寫成跟 `context_breeze` 相同格式的 `STT_check/output/<part>/<n>/<start>_<end>.csv` (start, end, text，秒)，標題另存 `_title.csv`，用來輔助修正 STT。
+**STT 路徑的字幕 OCR** (`01frames_crop/STT_check/subtitle_ocr.py`)：讀 `part_videos` 的全幅片段下方字幕條 (每 0.5 秒一格，GPU 解碼 + EasyOCR)，分辨字幕與標題 (同一畫面裡字比較大的那行、字高 ≥ `TITLE_MIN_H`、或同樣文字連續出現 ≥ `TITLE_MIN_SEC` 秒都算標題；少於 4 個字的地點標籤丟掉)，把字幕寫成跟 `context_breeze` 相同格式的 `STT_check/output/<part>/<n>/<start>_<end>.csv` (start, end, text，秒)，標題另存 `_title.csv`，用來輔助修正 STT。每句字幕另外截一張字幕區塊的圖到 `STT_check/output/pick_frames/<part>/<n>/<start>_<end>_sXX.jpg` (合併、過濾方式跟 `02merge_frames.py` + `03smooth_merged.py` 相同，同一句只截一張)。
+
+**用 Gemini 重新讀字幕** (`STT_check/gemini_pick_ocr.py`)：每個 `<n>` 的截圖拼成一張圖 (左邊印編號)，一次請求送 `N_PER_REQUEST` 個 `<n>`，Gemini 依編號回傳文字，輸出到 `STT_check/output_gemini/<part>/<n>/<start>_<end>.csv` (start, end, text, easyocr)；拼接圖存在 `output_gemini/sheets/`。失敗或漏回太多時自動切半重送。
 
 ### Phase4：手語員關鍵點 (`Phase4-Keypoint/`)
 
