@@ -107,7 +107,7 @@ Data Preparation/videos/
 |---|---|---|
 | `voice.py` | Whisper large-v3 (faster-whisper，轉成繁體) | `context/<part>/<n>/<start>_<end>.csv` |
 | `01voice.py` | [Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25) (針對台灣華語、中英夾雜微調；transformers) | `context_breeze/<part>/<n>/<start>_<end>.csv` |
-| `02gemini_correct.py` | 把 `context_breeze` 的句子送給 Gemini 修正同音錯字，**只能用 Phase3 `STT_check/output_gemini` (gemini_pick_ocr.py 讀出的畫面字幕) 當文字庫**：每個片段的句子連同同一片段的字幕一起送，Gemini 只能用字幕裡的字詞取代錯字；程式再逐段檢查，換上去的字 (連同前後 `CONTEXT` 個字) 要出現在該片段字幕裡才採用，否則還原，只補字 / 刪字也還原。沒有字幕的片段不送 Gemini、原樣寫出。一次請求送 `N_PER_REQUEST` 個 `<n>`，失敗或漏回太多時自動切成兩半重送。API key 寫在程式開頭的 `API_KEY` (留空讀環境變數 `GEMINI_API_KEY`，**填了不要 push**) | `context_breeze_gemini/<part>/<n>/<start>_<end>.csv` (多一欄 `original`；Phase5 STT 要用的話把 `STT_DIR` 改成這個資料夾) |
+| `02gemini_correct.py` | 把 `context_breeze` 的句子送給 Gemini 修正同音錯字，**只能用 Phase3 `STT_check/output_gemini` (gemini_pick_ocr.py 讀出的畫面字幕) 當文字庫**：文字庫是每個 `<n>` 一份 (`output_gemini/<part>/<n>.csv`)，同一支影片的句子連同它的文字庫一起送，Gemini 只能用文字庫裡的字詞取代錯字 (不限同一時間的字幕)，而且只回報「第幾句、錯的字詞、正確的字詞」，不回傳整句 (避免照字幕斷句把字幕整行抄進來)；程式自己換字並檢查：錯的字詞要在那一句裡，真正換掉的字 (連同前後 `CONTEXT` 個字) 要出現在該 `<n>` 的文字庫裡才採用，否則還原，只補字 / 刪字也還原。沒有文字庫的 `<n>` 不送 Gemini、原樣寫出。一次請求送 `N_PER_REQUEST` 個 `<n>`，失敗時自動切成兩半重送。API key 寫在程式開頭的 `API_KEY` (留空讀環境變數 `GEMINI_API_KEY`，**填了不要 push**) | `context_breeze_gemini/<part>/<n>/<start>_<end>.csv` (多一欄 `original`；Phase5 STT 要用的話把 `STT_DIR` 改成這個資料夾) |
 
 兩支程式的 part 都可輸入 `all`，已經轉過的片段會跳過；輸出欄位都是 `start, end, text`。
 兩種 `part_videos` 結構都讀得到 (STT 路徑多一層範圍資料夾)，輸出都是 `<part>/<n>/<start>_<end>.csv`。目前只作為參考，後面的步驟用的是 Phase3 的字幕。
@@ -133,7 +133,7 @@ Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下
 
 **STT 路徑的字幕 OCR** (`01frames_crop/STT_check/subtitle_ocr.py`)：讀 `part_videos` 的全幅片段下方字幕條 (每 0.5 秒一格，GPU 解碼 + EasyOCR)，分辨字幕與標題 (同一畫面裡字比較大的那行、字高 ≥ `TITLE_MIN_H`、或同樣文字連續出現 ≥ `TITLE_MIN_SEC` 秒都算標題；少於 4 個字的地點標籤丟掉)，把字幕寫成跟 `context_breeze` 相同格式的 `STT_check/output/<part>/<n>/<start>_<end>.csv` (start, end, text，秒)，標題另存 `_title.csv`，用來輔助修正 STT。每句字幕另外截一張字幕區塊的圖到 `STT_check/output/pick_frames/<part>/<n>/<start>_<end>_sXX.jpg` (合併、過濾方式跟 `02merge_frames.py` + `03smooth_merged.py` 相同，同一句只截一張)。
 
-**用 Gemini 重新讀字幕** (`STT_check/gemini_pick_ocr.py`)：每個 `<n>` 的截圖拼成一張圖 (左邊印編號)，一次請求送 `N_PER_REQUEST` 個 `<n>`，Gemini 依編號回傳文字，輸出到 `STT_check/output_gemini/<part>/<n>/<start>_<end>.csv` (start, end, text, easyocr)；拼接圖存在 `output_gemini/sheets/`。失敗或漏回太多時自動切半重送。
+**用 Gemini 讀出字幕文字庫** (`STT_check/gemini_pick_ocr.py`)：只讀 `pick_frames` 的截圖 (不讀字幕 csv)，每個 `<n>` 的截圖拼成一張圖，一次請求送 `N_PER_REQUEST` 個 `<n>`，Gemini 回傳每張圖讀到的字幕行；去掉重複後每個 `<n>` 存成一份文字庫 `STT_check/output_gemini/<part>/<n>.csv` (只有 text 一欄，沒有時間)，給 Phase2 `02gemini_correct.py` 用；拼接圖存在 `output_gemini/sheets/`。失敗或漏讀太多時自動切半重送。
 
 ### Phase4：手語員關鍵點 (`Phase4-Keypoint/`)
 
@@ -169,7 +169,7 @@ Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下
 | 版本 | 錨點與標籤來源 | 程式 | 輸出 |
 |---|---|---|---|
 | `OCR/` | Phase3 的字幕 (`06GeminiOCR_merged`) | `01get_fps.py` → `02find_sign_pauses.py` → `03split_npy.py` | `output/` |
-| `STT/` | Phase2 的語音轉文字 (`context_breeze`，`01voice.py` 的輸出) | `01get_fps.py` → `02find_sign_pauses.py` → `03split_npy.py` | `output/` |
+| `STT/` | Phase2 修正過錯字的語音句子 (`context_breeze_gemini`，`02gemini_correct.py` 的輸出) | `01get_fps.py` → `02find_sign_pauses.py` → `03split_npy.py` | `output/` |
 
 OCR 版：
 
@@ -184,12 +184,12 @@ STT 版 (三支都可輸入 `3`、`1,2,5` 或 `all`)：
 | 順序 | 程式 | 做什麼 | 輸出 (`output/`) |
 |---|---|---|---|
 | 1 | `STT/01get_fps.py` | 讀每個片段的 fps (和 OCR 版的輸出一樣) | `01fps/fps_<part>.csv` |
-| 2 | `STT/02find_sign_pauses.py` | 同 OCR 版，錨點改用語音句子的時間：直接讀 `context_breeze` 的 `.csv` (秒)，用 `01fps` 換成格數；沒有語音句子的片段會跳過 | `02pause/<part>/`、`02check_plots/` |
+| 2 | `STT/02find_sign_pauses.py` | 同 OCR 版，錨點改用語音句子的時間：直接讀 `context_breeze_gemini` 的 `.csv` (秒)，用 `01fps` 換成格數；沒有語音句子的片段會跳過 | `02pause/<part>/`、`02check_plots/` |
 | 3 | `STT/03split_npy.py` | 同 OCR 版，標籤是語音轉出來的文字 | `03segments/`、`03labels/` |
 
 `03segments/` 裡每個 `.npy` 都是 292 維；`03labels/` 是對應的文字 (`分段檔名: 文字`)。
 兩版都需要先用 Phase4 的 `03keypoint_combine.py` 產生 292 維的 `02combined`；STT 版另外需要 Phase2 的 `01voice.py`。
-STT 版沿用 OCR 版的停頓搜尋參數 (`SEARCH_BEFORE`、`SEARCH_AFTER`、`EXPECTED_LAG`)，可以看 `02check_plots` 再調整。
+STT 版的停頓搜尋參數依 part 13 量出的語音與手語時間關係重新設定：句首 (`START_*`) 預期和語音同時開始、前後各找 1 秒；句尾和兩句之間 (`END_*`) 預期比前一句語音結束晚 1 秒、往前 0.5 秒往後 2.5 秒找；語音間隔小於 `MERGE_GAP` (1.5 秒) 的兩句共用一個切點；搜尋範圍內動作能量都不低於 `PAUSE_THR` (0.5) 時視為沒有停頓，直接用語音邊界 + 延遲。可以看 `02check_plots` 再調整。
 
 ### 小工具 (`tools/`)
 

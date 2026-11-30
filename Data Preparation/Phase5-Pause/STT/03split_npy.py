@@ -1,8 +1,10 @@
 """STT 版第 3 步：依 02find_sign_pauses.py 找到的切點，把關鍵點 (02combined，292 維) 切成一句一個 .npy。
 
-和 OCR/03split_npy.py 一樣，輸出也在 output/ (Data Training V2 只讀 output/)，標籤是語音轉出來的文字。
+和 OCR/03split_npy.py 一樣，輸出也在 output/ (Data Training V2 只讀 output/)。
+標籤是 02pause/*.txt 每行冒號後的文字，也就是 02find_sign_pauses.py 從 context_breeze_gemini 的 .csv 讀的 text 欄
+(修正過錯字的語音句子，不是 original 欄的原始語音轉文字)。
 只處理 STT 路徑的 part (part_videos 裡有範圍資料夾的 part)；OCR 的 part 請用 OCR/03split_npy.py。
-執行後輸入 part：「13」、「13,14」或「all」(context_breeze 底下 STT 路徑的 part)。
+執行後輸入 part：「13」、「13,14」或「all」(context_breeze_gemini 底下 STT 路徑的 part)。
 """
 import re
 from pathlib import Path
@@ -16,7 +18,7 @@ NPY_DIR = "Data Preparation/Phase4-Keypoint/Keypoint_output/02combined"   # 完�
 TXT_DIR = "Data Preparation/Phase5-Pause/output/02pause"                  # STT/02find_sign_pauses.py 的 OUT_DIR
 SEG_DIR = "Data Preparation/Phase5-Pause/output/03segments"               # 輸出分段 .npy (292 維)
 LABEL_DIR = "Data Preparation/Phase5-Pause/output/03labels"               # 輸出「分段檔名: 語音文字」的 .txt
-STT_DIR = "Data Preparation/Phase2-STT/context_breeze"                   # all：這裡有的 part 才處理
+STT_DIR = "Data Preparation/Phase2-STT/context_breeze_gemini"            # all：這裡有的 part 才處理
 PART_VIDEOS_DIR = "Data Preparation/videos/part_videos"                  # 用來判斷是不是 STT 路徑的 part
 BOX_RE = re.compile(r"\d+(\.\d+)?(_\d+(\.\d+)?){3}")                  # STT 路徑的範圍資料夾，例如 0.20_0.73_0.10_0.33
 FEAT_DIM = 292                 # 手 128 + 身體 28 + 臉 136

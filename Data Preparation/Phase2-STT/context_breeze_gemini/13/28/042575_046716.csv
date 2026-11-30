@@ -10,11 +10,11 @@
 18.560,20.880,在能辨識程式語言的網站中,在能辨識程式語言的網站中
 20.880,22.920,約有 7 成使用 PHP,約有 7 成使用 PHP
 22.920,26.120,而這次的漏洞也引發廣泛的資安疑慮,而這次的漏洞也引發廣泛的資安疑慮
-26.120,28.760,資安公司 WithSecure 以及 Curity,資安公司 With Research 以及 Calif
-28.760,30.360,發現了相關的漏洞,發現了相關的漏洞
-30.360,32.320,並和 PHP 開發團隊,並和 PHP 開發團體
-32.320,34.720,以及 OpenAI 等單位協調處理,以及 OpenAI 等單位協調處理
-34.720,38.320,這個漏洞讓攻擊者在不需要身分驗證的情況下,這個漏洞讓攻擊者在不需要身份驗證的情況下
+26.120,28.760,資安公司 With Research 以及 Calif,資安公司 With Research 以及 Calif
+28.760,30.360,這個漏洞讓攻擊者在不需要,發現了相關的漏洞
+30.360,32.320,身分驗證的情況下遠端執行程式碼,並和 PHP 開發團體
+32.320,34.720,進一步控制受影響的伺服器,以及 OpenAI 等單位協調處理
+34.720,38.320,這個漏洞讓攻擊者在不需要身份驗證的情況下,這個漏洞讓攻擊者在不需要身份驗證的情況下
 38.320,39.920,遠端執行程式碼,遠端執行程式碼
 39.920,42.240,進一步控制受影響的伺服器,進一步控制受影響的伺服器
 42.240,44.520,甚至竊取資料或癱瘓服務,甚至竊取資料或癱瘓服務
@@ -30,7 +30,7 @@
 83.160,86.800,美國在內的國家資安機構也陸續發布警示,美國在內的國家資安機構也陸續發布警示
 86.800,87.520,法國,法國
 87.520,91.200,德國 芬蘭以及荷蘭等國政府的部分網站,德國 芬蘭以及荷蘭等國政府的部分網站
-91.200,93.440,也採取預防性的下線措施,也採取預防性的下限措施
+91.200,93.440,也採取預防性的下限措施,也採取預防性的下限措施
 93.440,96.640,部分網站已經在 22 號陸續地恢復服務,部分網站已經在 22 號陸續地恢復服務
 96.640,109.640,AI and computer science in general reduce the bar which is needed to develop working exploits and to overtax and weaponize vulnerabilities,AI and computer science in general reduce the bar which is needed to develop working exploits and to overtax and weaponize vulnerabilities
 109.640,117.160,therefore the risks are real and we should not especially the vendors should not postpone,therefore the risks are real and we should not especially the vendors should not postpone
@@ -42,4 +42,4 @@
 127.100,130.000,尚未完成更新的系統還是存有風險,尚未完成更新的系統還是存有風險
 130.000,133.880,這場資安攻防也考驗各國政府和企業修補漏洞,這場資安攻防也考驗各國政府和企業修補漏洞
 133.880,135.518,以及抵禦攻擊的速度,以及抵禦攻擊的速度
-135.778,137.374,公視新聞專屬分別營業,公視新聞專屬分別營業
+135.778,137.374,公視新聞張淑芬 編譯,公視新聞專屬分別營業

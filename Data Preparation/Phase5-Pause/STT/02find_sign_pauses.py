@@ -1,7 +1,7 @@
 """STT 版第 2 步：在語音句子的邊界附近找手語員動作停下來的地方，調整每句的起訖格。
 
-和 OCR/02find_sign_pauses.py 的演算法完全一樣，只是錨點改用語音句子的時間：
-直接讀 Phase2 01voice.py 的 context_breeze/<part>/<n>/<start>_<end>.csv (秒)，用 01get_fps.py 的 fps 換成格數。
+演算法和 OCR/02find_sign_pauses.py 相同，但錨點改用語音句子的時間，參數也依語音和手語的時間關係重新調過 (見參數設定)：
+讀 Phase2 02gemini_correct.py 的 context_breeze_gemini/<part>/<n>/<start>_<end>.csv (秒)，用 01get_fps.py 的 fps 換成格數。
 輸出和 OCR 版放在同一個 output/02pause/ (格式也一樣：「起始格-結束格: 文字」)；一個 part 只會走 OCR 或 STT 其中一條。
 只處理 STT 路徑的 part (part_videos 裡有範圍資料夾的 part)。
 執行後輸入 part：「13」、「13,14」或「all」(context_breeze 底下 STT 路徑的 part)。
@@ -22,7 +22,7 @@ warnings.filterwarnings("ignore")   # 執行時只顯示進度條
 
 # ================================================================ 路徑設定 (後面會再接 /<part>)
 NPY_DIR = "Data Preparation/Phase4-Keypoint/Keypoint_output/02combined"
-STT_DIR = "Data Preparation/Phase2-STT/context_breeze"              # Phase2 01voice.py 的輸出 (改成 context 就是讀 voice.py 的)
+STT_DIR = "Data Preparation/Phase2-STT/context_breeze_gemini"       # Phase2 02gemini_correct.py 的輸出 (用字幕文字庫修正過錯字的語音句子)
 PART_VIDEOS_DIR = "Data Preparation/videos/part_videos"             # 用來判斷是不是 STT 路徑的 part
 OUT_DIR = "Data Preparation/Phase5-Pause/output/02pause"
 FPS_CSV = "Data Preparation/Phase5-Pause/output/01fps"              # 裡面是 fps_<part>.csv (STT/01get_fps.py 寫的)
@@ -30,12 +30,22 @@ PLOT_DIR = "Data Preparation/Phase5-Pause/output/02check_plots"  # 不想畫圖�
 
 # ================================================================ 參數設定
 TXT_SUFFIX = "_frames"     # 輸出檔名：000600_001507.npy -> 000600_001507_frames.txt (和 OCR 版一樣)
-# 參數沿用 OCR 版；手語比語音慢多少和比字幕慢多少不一定一樣，可以看 02check_plots 再調整
-SEARCH_BEFORE = 0.5        # 往語音句子邊界之前找幾秒
-SEARCH_AFTER = 2.0         # 往語音句子邊界之後找幾秒
-EXPECTED_LAG = 0.5         # 預期手語比語音慢幾秒
+# 以下參數依 part 13 (785 支片段) 量出來的語音時間和手語動作能量的關係設定：
+#   - 片段開頭：手語員開始動的時間 ≈ 第一句語音開始 (中位數 -0.07 秒，一半落在 -0.8~+0.7 秒)
+#   - 片段結尾：手語員停下的時間 ≈ 最後一句語音結束 (中位數 +0.07 秒，一半落在 -0.7~+1.1 秒)
+#   - 句子之間：語音有空白時，明顯的停頓多出現在前一句語音結束後 +0.5~+2 秒、下一句開始前 0.5~1 秒；
+#     空白越長越常停 (0.3~0.6 秒：44%，1~2 秒：65%，2 秒以上：73%)
+#   - 語音沒有空白 (斷句只是標點) 的地方，手語員多半沒停 (附近有明顯停頓的比例 22%，比隨便取一點的 28% 還低)
+#     → 這種邊界附近找不到明顯停頓時，不硬找最低點，直接用「語音邊界 + 延遲」
+START_BEFORE = 1.0         # 句首：往語音開始之前找幾秒
+START_AFTER = 1.0          # 句首：往語音開始之後找幾秒
+START_LAG = 0.0            # 句首：預期手語比語音晚幾秒開始
+END_BEFORE = 0.5           # 句尾 / 兩句之間：往前一句語音結束之前找幾秒
+END_AFTER = 2.5            # 句尾 / 兩句之間：往前一句語音結束之後找幾秒
+END_LAG = 1.0              # 句尾 / 兩句之間：預期手語比語音晚幾秒結束
+PAUSE_THR = 0.5            # 搜尋範圍內最低的動作能量 (1 = 一般動作量) 要低於這個才算有停頓，否則用語音邊界 + 延遲
 MIN_LEN = 0.3              # 每句至少幾秒
-MERGE_GAP = 0.5            # 兩句間隔小於幾秒就共用一個切點
+MERGE_GAP = 1.5            # 兩句語音間隔小於幾秒就共用一個切點 (語音空白通常不到 1 秒，手語員在這段空白之後才停)
 FRAME_OFFSET = 0           # 秒數換出來的格 + FRAME_OFFSET = .npy 的列索引
 
 # ---------------------------------------------------------------- 特徵位置
@@ -181,6 +191,7 @@ class Boundary:
     seg_end: int       # 是哪一句的結尾 (-1 = 沒有)
     seg_start: int     # 是哪一句的開頭 (-1 = 沒有)
     frame: int = -1
+    paused: bool = False   # 是否找到明顯的停頓 (False = 用語音邊界 + 延遲)
 
 
 def build_boundaries(segs, merge_gap):
@@ -207,20 +218,28 @@ def low_run(energy, t, lo, hi):
     return a, b
 
 
+def search_params(kind, fps):
+    """句首用 START_*，句尾和兩句之間 (錨點是前一句的語音結束) 用 END_*；回傳 (往前格數, 往後格數, 延遲格數)。"""
+    if kind == "start":
+        return round(START_BEFORE * fps), round(START_AFTER * fps), round(START_LAG * fps)
+    return round(END_BEFORE * fps), round(END_AFTER * fps), round(END_LAG * fps)
+
+
 def find_pauses(energy, bounds, fps):
     T = len(energy)
-    before, after = round(SEARCH_BEFORE * fps), round(SEARCH_AFTER * fps)
-    lag, span = round(EXPECTED_LAG * fps), max(1, before + after)
     min_len, hold = max(1, round(MIN_LEN * fps)), max(1, round(0.3 * fps))
     minima, _ = find_peaks(-energy)
 
-    # 每個邊界的候選點與分數
+    # 每個邊界的候選點與分數；搜尋範圍內沒有明顯停頓時，候選點只有「語音邊界 + 延遲」
     cands, costs, windows = [], [], []
     for b in bounds:
+        before, after, lag = search_params(b.kind, fps)
+        span = max(1, before + after)
         lo, hi = int(np.clip(b.anchor - before, 0, T - 1)), int(np.clip(b.anchor + after, 0, T - 1))
+        expected = int(np.clip(b.anchor + lag, lo, hi))
         c = set(minima[(minima >= lo) & (minima <= hi)].tolist())
         c.add(lo + int(np.argmin(energy[lo:hi + 1])))
-        c = np.array(sorted(c))
+        c = np.array(sorted(t for t in c if energy[t] < PAUSE_THR) or [expected])
         cands.append(c)
         costs.append(energy[c] + LAG_WEIGHT * np.abs(c - b.anchor - lag) / span)
         windows.append((lo, hi))
@@ -240,8 +259,12 @@ def find_pauses(energy, bounds, fps):
         if i > 0:
             j = int(back[i - 1][j])
 
-    # 微調：停頓是一段時間
+    # 微調：停頓是一段時間 (沒有明顯停頓的邊界就直接用語音邊界 + 延遲)
     for b, t, (lo, hi) in zip(bounds, picks, windows):
+        b.paused = bool(energy[t] < PAUSE_THR)
+        if not b.paused:
+            b.frame = t
+            continue
         a, z = low_run(energy, t, lo, hi)
         mid = (a + z) // 2
         if b.kind == "end":          # 句尾：靜止開始後不久

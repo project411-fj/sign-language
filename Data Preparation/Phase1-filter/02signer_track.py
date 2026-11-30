@@ -38,8 +38,7 @@ from ultralytics import YOLO
 #   有多個位置就寫成 list：[(0.12, 0.95, 0.62, 0.93), (0.10, 0.80, 0.02, 0.30)]
 #   相對路徑從專案根目錄 (sign-language/) 算起，也可以寫完整路徑
 VIDEOS = {
-    r"Data Preparation\videos\source_videos\13\1.mp4": None,
-    r"Data Preparation\videos\source_videos\13\3.mp4": None,
+    
 }
 
 BASE = Path(__file__).resolve().parent          # Data Preparation/Phase1-filter/
