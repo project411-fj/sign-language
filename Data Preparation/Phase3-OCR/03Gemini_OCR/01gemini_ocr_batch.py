@@ -13,13 +13,15 @@ MERGED_DIR = BASE / "02EasOCR_merged"
 OUTPUT_DIR = BASE / "04GeminiOCR_context"
 
 MODEL_NAME = "gemini-3.5-flash-lite"
-BATCH_SIZE = 32       # 每次請求送幾張圖
+BATCH_SIZE = 32       # 每次請求送幾張圖 (太大 (例如 196) 時 Gemini 常把多行字幕直接接在一起、不留空格，04filter_check.py 就切不出名條)
 MAX_RETRY = 3         # 單一批次失敗時最多重試幾次
 SLEEP_BETWEEN = 1.0   # 每次請求之間停幾秒
 
 PROMPT = """你會收到數張編號的字幕圖片。
 請逐字輸出每張圖片中的字幕文字，包含中文、英文、數字與標點。
 不要翻譯、不要改寫、不要補字、不要加任何說明。
+圖片中有多行文字時，依由上到下的順序輸出，每一行之間用一個半形空格分開，不可直接接在一起。
+同一行裡分開的字塊 (例如「職稱 姓名」) 之間也用一個半形空格分開。
 若某張圖片中沒有文字，text 填 NOWORD。
 
 回傳 JSON 陣列，每張圖片一個物件：{"index": 圖片編號, "text": 文字}

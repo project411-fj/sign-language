@@ -1,0 +1,84 @@
+export type Word = [string, number];
+
+export interface Sentence {
+  start: number;          // 在原影片裡的秒數
+  end: number;
+  words: Word[];          // 有把握的關鍵詞
+  candidates: Word[];     // 沒超過門檻、分數較高的詞 (只當參考)
+  options: string[] | null; // Gemini 造的 3 種完整句子：words 一定用到、candidates 可用可不用 (沒有詞或 Gemini 失敗時是 null)
+}
+
+export interface TranslateResult {
+  text: string;
+  sentences: Sentence[];
+  compose_error: string | null;  // Gemini 造句失敗的原因
+  clips: number;          // 找到幾段手語員片段
+  frames: number;
+  fps: number;
+  seconds: number;
+}
+
+export interface Step {
+  name: string;
+  progress: number;       // 0~1
+}
+
+export interface Progress {
+  steps: Step[];          // 第一步是上傳，後面是後端回報的步驟
+  current: number;        // 目前在第幾步
+  queued: boolean;        // 後端正在處理別的影片，排隊中
+}
+
+interface Job {
+  status: "queued" | "running" | "done" | "error";
+  step: number;
+  steps: Step[];
+  result: TranslateResult | null;
+  error: string | null;
+}
+
+const POLL_MS = 500;
+const BACKEND_STEPS = ["找手語員", "抽取關鍵點", "切句與辨識", "造句"];
+
+function upload(file: File, onProgress: (p: number) => void): Promise<string> {
+  // fetch 拿不到上傳進度，所以用 XMLHttpRequest
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/translate");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let body: { job_id?: string; detail?: string } | null = null;
+      try { body = JSON.parse(xhr.responseText); } catch { /* 不是 JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300 && body?.job_id) resolve(body.job_id);
+      else reject(new Error(body?.detail ?? `伺服器錯誤 (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error("無法連線到後端，請確認 python GUI/Backend/app.py 有在執行"));
+    const form = new FormData();
+    form.append("file", file);
+    xhr.send(form);
+  });
+}
+
+export async function translateVideo(file: File, onProgress: (p: Progress) => void): Promise<TranslateResult> {
+  const steps: Step[] = [{ name: "上傳影片", progress: 0 }, ...BACKEND_STEPS.map((name) => ({ name, progress: 0 }))];
+  onProgress({ steps, current: 0, queued: false });
+
+  const jobId = await upload(file, (p) => {
+    steps[0] = { ...steps[0], progress: p };
+    onProgress({ steps: [...steps], current: 0, queued: false });
+  });
+  steps[0] = { ...steps[0], progress: 1 };
+
+  for (;;) {
+    const res = await fetch(`/api/jobs/${jobId}`).catch(() => null);
+    if (!res) throw new Error("和後端的連線中斷，請確認後端是否還在執行");
+    const job: Job | null = await res.json().catch(() => null);
+    if (!res.ok || !job) throw new Error((job as { detail?: string } | null)?.detail ?? `伺服器錯誤 (${res.status})`);
+
+    const all = [steps[0], ...job.steps];
+    onProgress({ steps: all, current: job.step + 1, queued: job.status === "queued" });
+    if (job.status === "done" && job.result) return job.result;
+    if (job.status === "error") throw new Error(job.error ?? "處理失敗");
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+}
