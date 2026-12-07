@@ -183,7 +183,8 @@ def update_box_log(num, n, intervals):
 # ---------------------------------------------------------------- 剪一支影片
 def cut_video(num, n, intervals, q):
     """剪一支影片的所有片段，透過 q 通知主程式：開始 (片段數)、每剪完一段、結束。回傳失敗的片段。"""
-    q.put(("start", n, len(intervals)))
+    key = f"{num}/{n}"            # 一次跑多個 part 時，不同 part 的影片編號會重複
+    q.put(("start", key, len(intervals)))
     src = VIDEO_DIR / num / f"{n}.mp4"
     info = video_info(src)
     fps = info[3]
@@ -205,51 +206,56 @@ def cut_video(num, n, intervals, q):
                 err = str(exc)
             if err:
                 failed.append(f"{num}/{n}.mp4 {s}-{e} 裁切 ({box})：{err}")
-        q.put(("tick", n, 1))
-    q.put(("end", n, 0))
+        q.put(("tick", key, 1))
+    q.put(("end", key, 0))
     return failed
 
 
 if __name__ == "__main__":
-    num = input("part: ").strip()
-    txts = sorted((INTERVAL_DIR / num).glob("*_frames.txt"), key=lambda p: int(p.stem.split("_")[0]))
-    if not txts:
-        raise SystemExit(f"{INTERVAL_DIR / num} 裡沒有 *_frames.txt")
+    answer = input("part (例如 13 或 13,14): ").strip()
+    nums = [x.strip() for x in answer.replace("，", ",").split(",") if x.strip()]
+    if not nums:
+        raise SystemExit("沒有輸入 part")
 
     # 先讀完所有區間，才知道總片段數；同時檢查影片存在、格式正確，避免剪到一半才失敗
     jobs, problems, skipped, no_box = [], [], 0, 0
-    for txt in txts:
-        n = txt.stem.split("_")[0]   # 1_frames.txt → 1 → 對應 1.mp4
-        try:
-            intervals = read_intervals(txt)
-        except ValueError as exc:
-            problems.append(str(exc))
+    for num in nums:
+        txts = sorted((INTERVAL_DIR / num).glob("*_frames.txt"), key=lambda p: int(p.stem.split("_")[0]))
+        if not txts:
+            print(f"part {num}：{INTERVAL_DIR / num} 裡沒有 *_frames.txt，跳過")
             continue
-        if intervals and not (VIDEO_DIR / num / f"{n}.mp4").is_file():
-            problems.append(f"找不到影片 {VIDEO_DIR / num / f'{n}.mp4'}")
-            continue
-        no_box += sum(box is None for _, _, box in intervals)
-        todo = [iv for iv in intervals if todo_of(num, n, *iv)]
-        skipped += len(intervals) - len(todo)
-        if todo or any(box for _, _, box in intervals):
-            jobs.append((n, todo, intervals))
-        if todo:
-            boxes = sorted({b for _, _, b in todo if b})
-            print(f"{n}.mp4：{len(todo)} 個片段" + (f"，範圍 {'、'.join(boxes)}" if boxes else ""))
+        for txt in txts:
+            n = txt.stem.split("_")[0]   # 1_frames.txt → 1 → 對應 1.mp4
+            try:
+                intervals = read_intervals(txt)
+            except ValueError as exc:
+                problems.append(str(exc))
+                continue
+            if intervals and not (VIDEO_DIR / num / f"{n}.mp4").is_file():
+                problems.append(f"找不到影片 {VIDEO_DIR / num / f'{n}.mp4'}")
+                continue
+            no_box += sum(box is None for _, _, box in intervals)
+            todo = [iv for iv in intervals if todo_of(num, n, *iv)]
+            skipped += len(intervals) - len(todo)
+            if todo or any(box for _, _, box in intervals):
+                jobs.append((num, n, todo, intervals))
+            if todo:
+                boxes = sorted({b for _, _, b in todo if b})
+                print(f"{num}/{n}.mp4：{len(todo)} 個片段" + (f"，範圍 {'、'.join(boxes)}" if boxes else ""))
     if problems:
         raise SystemExit("\n".join(problems))
-    total = sum(len(todo) for _, todo, _ in jobs)
+    total = sum(len(todo) for _, _, todo, _ in jobs)
     print(f"共 {total} 個片段要剪" + (f" ({skipped} 個已經剪好，跳過)" if skipped else ""))
     if no_box:
         print(f"注意：{no_box} 個區間沒有範圍 (只有兩欄)，只輸出全幅片段；手語員要用 Phase4 OCR/01cropV2.py 裁")
     if not total:
-        for n, _, intervals in jobs:          # 片段都剪好了，還是把範圍紀錄補齊
+        for num, n, _, intervals in jobs:     # 片段都剪好了，還是把範圍紀錄補齊
             update_box_log(num, n, intervals)
         raise SystemExit(0)
 
     # 主進度條：影片數；副進度條：每個同時在剪的影片各一條，顯示該影片剪了幾個片段
-    work = [(n, todo, intervals) for n, todo, intervals in jobs if todo]
-    main_bar = tqdm(total=len(work), desc=f"part {num}", unit="video", position=0)
+    work = [(num, n, todo) for num, n, todo, _ in jobs if todo]
+    main_bar = tqdm(total=len(work), desc=f"part {','.join(nums)}", unit="video", position=0)
     sub_bars = [tqdm(total=1, desc="  等待中", unit="clip", position=i + 1) for i in range(WORKERS)]
     free = list(range(WORKERS))   # 目前空著的副進度條
     using = {}                    # 影片編號 → 它用的副進度條
@@ -260,7 +266,7 @@ if __name__ == "__main__":
             i = free.pop(0)
             using[n] = i
             sub_bars[i].reset(total=val)
-            sub_bars[i].set_description(f"  {n}.mp4")
+            sub_bars[i].set_description(f"  {n}.mp4")     # n = "<part>/<影片編號>"
         elif kind == "tick":
             sub_bars[using[n]].update(val)
         else:
@@ -271,7 +277,7 @@ if __name__ == "__main__":
     q = Queue()
     failed = []
     with ThreadPoolExecutor(WORKERS) as executor:
-        pending = {executor.submit(cut_video, num, n, todo, q) for n, todo, _ in work}
+        pending = {executor.submit(cut_video, num, n, todo, q) for num, n, todo in work}
         while pending:
             done, pending = wait(pending, timeout=0.2)
             while not q.empty():
@@ -281,7 +287,7 @@ if __name__ == "__main__":
                 main_bar.update()
         while not q.empty():
             handle(q.get())
-    for n, _, intervals in jobs:          # 每個片段用哪個範圍裁切 (Phase5 STT/ 靠這個判斷 STT 路徑)
+    for num, n, _, intervals in jobs:     # 每個片段用哪個範圍裁切 (Phase5 STT/ 靠這個判斷 STT 路徑)
         update_box_log(num, n, intervals)
 
     for bar in sub_bars:
@@ -292,4 +298,4 @@ if __name__ == "__main__":
         for line in failed:
             print(f"  {line}")
     else:
-        print(f"\n全部完成：全幅片段在 {OUTPUT / num}，裁好的手語員片段在 {KEYPOINT_OUTPUT / num}")
+        print(f"\n全部完成 (part {','.join(nums)})：全幅片段在 {OUTPUT}/<part>，裁好的手語員片段在 {KEYPOINT_OUTPUT}/<part>")

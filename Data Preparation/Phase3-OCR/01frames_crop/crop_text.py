@@ -60,12 +60,30 @@ def crop(input_path, output_root):
         raise RuntimeError(f"{input_path}：{result.stderr.strip()}")
 
 
+def parse_parts(text, root):
+    """「16,17,18」、「16 17 18」、「16-20」或混用 (「13, 16-18」)；「all」= root 裡所有 part。照輸入順序、去掉重複。"""
+    if text.strip().lower() == "all":
+        return sorted((p.name for p in root.iterdir() if p.is_dir()), key=lambda x: (len(x), x))
+    parts = []
+    for item in text.replace("，", ",").replace(",", " ").split():
+        if "-" in item:
+            a, b = (int(x) for x in item.split("-", 1))
+            parts += [str(i) for i in range(a, b + 1)]
+        else:
+            parts.append(item)
+    return list(dict.fromkeys(parts))
+
+
 if __name__ == "__main__":
-    num = input("part: ").strip()
-    input_paths = sorted((INPUT_DIR / num).glob("*/*.mp4"), key=lambda p: (int(p.parent.name), p.stem))
+    parts = parse_parts(input("part (可一次多個，例如 16,17,18、16-20 或 all): "), INPUT_DIR)
+    jobs = []   # (part, 影片)
+    for num in parts:
+        input_paths = sorted((INPUT_DIR / num).glob("*/*.mp4"), key=lambda p: (int(p.parent.name), p.stem))
+        print(f"part {num}：{len(input_paths)} 支影片" + ("" if input_paths else f" ({INPUT_DIR / num} 裡沒有，跳過)"))
+        jobs += [(num, p) for p in input_paths]
     # 實際工作在 ffmpeg 子程序裡做，用執行緒就夠了
     with ThreadPoolExecutor(WORKERS) as executor:
         # 保留子目錄（1, 2, 3…），避免不同影片的片段檔名互相覆蓋
-        futures = [executor.submit(crop, p, OUTPUT_ROOT / num / p.parent.name) for p in input_paths]
-        for future in tqdm(as_completed(futures), total=len(futures), desc=f"part {num}", unit="video"):
+        futures = [executor.submit(crop, p, OUTPUT_ROOT / num / p.parent.name) for num, p in jobs]
+        for future in tqdm(as_completed(futures), total=len(futures), desc=f"part {','.join(parts)}", unit="video"):
             future.result()   # 某支影片失敗時把錯誤拋出來

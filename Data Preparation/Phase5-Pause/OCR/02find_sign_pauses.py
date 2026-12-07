@@ -14,6 +14,8 @@ warnings.filterwarnings("ignore")   # 執行時只顯示進度條
 # ================================================================ 路徑設定 (後面會再接 /<part>)
 NPY_DIR = r"Data Preparation\Phase4-Keypoint\Keypoint_output\02combined"
 TXT_DIR = r"Data Preparation\Phase3-OCR\OCR_output\06GeminiOCR_merged"
+CLEAN_TXT_DIR = r"Data Preparation\Phase3-OCR\OCR_output\07GeminiOCR_clean"   # 04clean_labels.py 的輸出
+CLEAN_FROM_PART = 13       # part >= 這個值讀 CLEAN_TXT_DIR，其他讀 TXT_DIR
 OUT_DIR = r"Data Preparation\Phase5-Pause\output\02pause"
 FPS_CSV = r"Data Preparation\Phase5-Pause\output\01fps"          # 裡面是 fps_<part>.csv
 PLOT_DIR = r"Data Preparation\Phase5-Pause\output\02check_plots"  # 不想畫圖就改成 None
@@ -293,7 +295,9 @@ def save_plot(path, energy, old, new):
 def main():
     part = input("part: ")
     npy_dir = Path(NPY_DIR) / part
-    txt_dir = Path(TXT_DIR) / part
+    use_clean = part.strip().isdigit() and int(part) >= CLEAN_FROM_PART
+    txt_dir = Path(CLEAN_TXT_DIR if use_clean else TXT_DIR) / part
+    tqdm.write(f"字幕來源：{txt_dir}")
     out_dir = Path(OUT_DIR) / part
     plot_dir = Path(PLOT_DIR) / part if PLOT_DIR else None
     failed_log = Path(__file__).parent / f"failed_pause_part_{part}.txt"

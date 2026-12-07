@@ -110,7 +110,7 @@ Data Preparation/videos/
 | `02gemini_correct.py` | 把 `context_breeze` 的句子送給 Gemini 修正同音錯字，**只能用 Phase3 `STT_check/output_gemini` (gemini_pick_ocr.py 讀出的畫面字幕) 當文字庫**：文字庫是每個 `<n>` 一份 (`output_gemini/<part>/<n>.csv`)，同一支影片的句子連同它的文字庫一起送，Gemini 只能用文字庫裡的字詞取代錯字 (不限同一時間的字幕)，而且只回報「第幾句、錯的字詞、正確的字詞」，不回傳整句 (避免照字幕斷句把字幕整行抄進來)；程式自己換字並檢查：錯的字詞要在那一句裡，真正換掉的字 (連同前後 `CONTEXT` 個字) 要出現在該 `<n>` 的文字庫裡才採用，否則還原，只補字 / 刪字也還原。沒有文字庫的 `<n>` 不送 Gemini、原樣寫出。一次請求送 `N_PER_REQUEST` 個 `<n>`，失敗時自動切成兩半重送。API key 寫在程式開頭的 `API_KEY` (留空讀環境變數 `GEMINI_API_KEY`，**填了不要 push**) | `context_breeze_gemini/<part>/<n>/<start>_<end>.csv` (多一欄 `original`；Phase5 STT 要用的話把 `STT_DIR` 改成這個資料夾) |
 
 兩支程式的 part 都可輸入 `all`，已經轉過的片段會跳過；輸出欄位都是 `start, end, text`。
-兩種 `part_videos` 結構都讀得到 (STT 路徑多一層範圍資料夾)，輸出都是 `<part>/<n>/<start>_<end>.csv`。目前只作為參考，後面的步驟用的是 Phase3 的字幕。
+兩種 `part_videos` 結構都讀得到 (STT 路徑多一層範圍資料夾)，輸出都是 `<part>/<n>/<start>_<end>.csv`。目前只作為參考，後面的步驟用的是 Phase3 的字幕 (part 13 之後也改用 OCR，不用再跑 Phase2)。
 
 Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下一句的 start，停頓被算進句子裡)。`01voice.py` 另外用
 [Silero VAD](https://github.com/snakers4/silero-vad) (`pip install silero-vad`) 找出實際有人聲的區間，把每句的 start / end
@@ -130,6 +130,25 @@ Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下
 | 8 | `03Gemini_OCR/03merge_frames.py` | 再合併相似的句子 | `06GeminiOCR_merged/` |
 
 最終字幕格式 (`06GeminiOCR_merged/<part>/<n>/<start>_<end>_frames.txt`)：每行 `起始格-結束格: 字幕`。
+
+**part 13 之後也走這條 OCR 流程** (不再用 Phase2 的語音)，只有第 1 步換成 `01frames_crop/crop_subtitle.py`，第 2～8 步和 Phase5 `OCR/` 都跟 part 1～12 一樣：
+
+```text
+crop_subtitle.py → 01EasOCR.py → 02merge_frames.py → 03smooth_merged.py → 04pick_frames.py
+→ 01gemini_ocr_batch.py → 02merge_frames.py → 03merge_frames.py (→ 04filter_check.py) → Phase4 → Phase5 OCR/
+```
+
+part 13 之後字幕的位置不固定 (主播畫面一行、新聞畫面兩行)，畫面下方還有標題和人名，`crop_subtitle.py` 用**更新頻率**分出字幕：
+每 0.5 秒 OCR 一格畫面下方的文字，整支影片 `<n>` 依文字的高度分成幾列，每一列的文字接成一段一段，
+「換一句」= 一段結束就接著另一段不同的文字——字幕幾秒就換一句、一句接一句；標題同一段停留十幾到幾十秒；人名出現一下就消失、不會接著換。
+同一個高度在不同版面的角色不一樣 (主播畫面的字幕列，在新聞畫面可能是人名)，所以每段文字都跟**同一段時間** (前後 `LOCAL_SEC` 秒) 的其他列比：
+換句最多的那一列是字幕；和字幕某一句同時出現、同時消失的另一列是兩行字幕的第二行；附近沒有換句時 (很短的片段) 才看整支影片的統計。
+停留 ≥ `STILL_SEC` 秒的文字一定不是字幕。
+然後每個片段只留下字幕的框，其他地方塗黑，存成 `01frames_crop/<part>/<n>/<start>_<end>_frames.mp4` (`01EasOCR.py`、`04pick_frames.py` 都讀得懂)。
+每支影片的判斷結果在 `01frames_crop/subtitle_boxes/<part>/<n>/_rows.png` (綠點 = 字幕、紅點 = 其他) 和 `_rows.json`；
+判斷錯時在 `SUBTITLE_ROWS` 手動指定字幕的高度範圍。每格 OCR 的結果存在 `<start>_<end>.lines.json`，改參數重跑不用再 OCR，
+已經裁好的片段會自動重做 (舊方法裁的 part 13、14 也會重做，第一次要重新 OCR)。
+`04filter_check.py` (選用) 再刪掉記者署名、名條、日期這類跟字幕在同一個位置的文字。
 
 **STT 路徑的字幕 OCR** (`01frames_crop/STT_check/subtitle_ocr.py`)：讀 `part_videos` 的全幅片段下方字幕條 (每 0.5 秒一格，GPU 解碼 + EasyOCR)，分辨字幕與標題 (同一畫面裡字比較大的那行、字高 ≥ `TITLE_MIN_H`、或同樣文字連續出現 ≥ `TITLE_MIN_SEC` 秒都算標題；少於 4 個字的地點標籤丟掉)，把字幕寫成跟 `context_breeze` 相同格式的 `STT_check/output/<part>/<n>/<start>_<end>.csv` (start, end, text，秒)，標題另存 `_title.csv`，用來輔助修正 STT。每句字幕另外截一張字幕區塊的圖到 `STT_check/output/pick_frames/<part>/<n>/<start>_<end>_sXX.jpg` (合併、過濾方式跟 `02merge_frames.py` + `03smooth_merged.py` 相同，同一句只截一張)。
 
@@ -164,7 +183,7 @@ Whisper 系列模型給的句子時間是首尾相接的 (上一句的 end = 下
 ### Phase5：依手語停頓切句 (`Phase5-Pause/`)
 
 字幕、語音出現的時間通常比手語早一點，所以不直接用它們的時間切，而是在句子邊界附近找手語員動作停下來的地方。
-依切句錨點的來源分成兩版，演算法相同。兩版都輸出到同一個 `output/` (`Data Training V2` 只讀 `output/03labels`、`output/03segments`)；一個 part 只會走 OCR 或 STT 其中一條，所以不會互相蓋掉。STT 版只處理 STT 路徑的 part (`part_videos` 裡有範圍資料夾的 part)，輸入 `all` 也不會動到 OCR 的 part：
+依切句錨點的來源分成兩版，演算法相同。**現在 part 1～12 和 part 13 之後都用 `OCR/` 版**；`STT/` 版 (用語音句子當錨點) 保留作為紀錄。兩版都輸出到同一個 `output/` (`Data Training V2` 只讀 `output/03labels`、`output/03segments`)；一個 part 只會走 OCR 或 STT 其中一條，所以不會互相蓋掉。STT 版只處理 STT 路徑的 part (`part_videos` 裡有範圍資料夾的 part)，輸入 `all` 也不會動到 OCR 的 part：
 
 | 版本 | 錨點與標籤來源 | 程式 | 輸出 |
 |---|---|---|---|

@@ -12,11 +12,19 @@ INPUT_DIR = Path("Data Preparation") / "Phase3-OCR" / "01frames_crop"           
                                                                                         # 或 <start>_<end>_frames.mp4 (crop_subtitle.py 的輸出，第 k 格 = frame_00000k.jpg)
 OUTPUT_DIR = Path("Data Preparation") / "Phase3-OCR" / "OCR_output" / "01EasOCR_text"  # 01EasOCR_text/<part>/<n>/<start>_<end>_frames.txt
 STEP = 15            # 粗掃取樣間隔（幀）
-CHUNK = 1           # 一次送進文字偵測的幀數（記憶體不足就調小，最小 1）
+CHUNK = 16           # 一次送進文字偵測的幀數（記憶體不足就調小，最小 1）
 BATCH_SIZE = 128     # 文字辨識階段的 batch size（顯存不足就調小）
 IO_THREADS = 8       # 讀圖的執行緒數
-FINE_SEARCH = "linear"   # 細掃 (只處理前後兩個取樣點文字不同的區間) 怎麼找換句的那一格：
+FINE_SEARCH = "binary"   # 細掃 (只處理前後兩個取樣點文字不同的區間) 怎麼找換句的那一格：
                          # "binary" 二分搜尋，每個區間約 log2(STEP) 格；"linear" 把區間裡每一格都 OCR (原本的做法)
+THREADS = 3          # PyTorch / OpenCV 在 CPU 上用幾個執行緒 (None = 預設，用全部核心)
+                     # 實測 (14 核、RTX 5060 Ti)：1、2 約 4.5 格/秒；3 以上都約 14 格/秒，3 吃最少 CPU (約 2.4 核)
+                     # 預設會開跟核心數一樣多的執行緒，但每一格的 CPU 工作很小，執行緒多了大多在互相等待：
+                     # CPU 會吃到 90% 以上，速度卻沒有變快。可以試 2、4、8，選副進度條每秒格數最高的
+
+if THREADS:
+    torch.set_num_threads(THREADS)
+    cv2.setNumThreads(THREADS)
 
 reader = easyocr.Reader(["ch_tra"], gpu=True)
 
@@ -149,24 +157,44 @@ def scan(frames, out_path, bar):
     return measured, len(paths)
 
 
+def parse_parts(text, root):
+    """「16,17,18」、「16 17 18」、「16-20」或混用 (「13, 16-18」)；「all」= root 裡所有 part。照輸入順序、去掉重複。"""
+    if text.strip().lower() == "all":
+        return sorted((p.name for p in root.iterdir() if p.is_dir()), key=lambda x: (len(x), x))
+    parts = []
+    for item in text.replace("，", ",").replace(",", " ").split():
+        if "-" in item:
+            a, b = (int(x) for x in item.split("-", 1))
+            parts += [str(i) for i in range(a, b + 1)]
+        else:
+            parts.append(item)
+    return list(dict.fromkeys(parts))
+
+
 if __name__ == "__main__":
-    num = input("part: ").strip()
-    frame_dirs = sorted(
-        [p for p in (INPUT_DIR / num).glob("*/*_frames") if p.is_dir()]
-        + list((INPUT_DIR / num).glob("*/*_frames.mp4")),
-        key=lambda p: (int(p.parent.name), p.name),
-    )
-    # 已經有輸出 .txt 的片段跳過 (中斷後重新執行會從還沒做完的繼續；要重做就刪掉那個 .txt)
-    done = [d for d in frame_dirs if (OUTPUT_DIR / num / d.parent.name / f"{d.stem}.txt").exists()]
-    frame_dirs = [d for d in frame_dirs if d not in done]
-    print(f"part {num}：{len(done)} 個片段已經做過 (跳過)，這次處理 {len(frame_dirs)} 個")
-    main_bar = tqdm(total=len(frame_dirs), desc=f"part {num}", unit="clip", position=0)
+    parts = parse_parts(input("part (可一次多個，例如 16,17,18、16-20 或 all): "), INPUT_DIR)
+    todo = []          # (part, 片段)
+    for num in parts:
+        frame_dirs = sorted(
+            [p for p in (INPUT_DIR / num).glob("*/*_frames") if p.is_dir()]
+            + list((INPUT_DIR / num).glob("*/*_frames.mp4")),
+            key=lambda p: (int(p.parent.name), p.name),
+        )
+        if not frame_dirs:
+            print(f"part {num}：{INPUT_DIR / num} 裡沒有片段 (跳過)")
+            continue
+        # 已經有輸出 .txt 的片段跳過 (中斷後重新執行會從還沒做完的繼續；要重做就刪掉那個 .txt)
+        done = [d for d in frame_dirs if (OUTPUT_DIR / num / d.parent.name / f"{d.stem}.txt").exists()]
+        frame_dirs = [d for d in frame_dirs if d not in done]
+        print(f"part {num}：{len(done)} 個片段已經做過 (跳過)，這次處理 {len(frame_dirs)} 個")
+        todo += [(num, d) for d in frame_dirs]
+    main_bar = tqdm(total=len(todo), desc=f"part {','.join(parts)}", unit="clip", position=0)
     sub_bar = tqdm(total=1, desc="  粗掃", unit="frame", position=1)
     total_ocr = total_frames = 0
 
     with ThreadPoolExecutor(IO_THREADS) as pool:
-        for frame_dir in frame_dirs:
-            main_bar.set_postfix_str(f"{frame_dir.parent.name}/{frame_dir.name}  已 OCR {total_ocr}/{total_frames} 幀")
+        for num, frame_dir in todo:
+            main_bar.set_postfix_str(f"part {num} {frame_dir.parent.name}/{frame_dir.name}  已 OCR {total_ocr}/{total_frames} 幀")
             out_dir = OUTPUT_DIR / num / frame_dir.parent.name   # 保留子目錄（1, 2, 3…），避免不同影片的片段檔名互相覆蓋
             out_dir.mkdir(parents=True, exist_ok=True)
             c, n = process_video(frame_dir, out_dir / f"{frame_dir.stem}.txt", pool, sub_bar)

@@ -3,8 +3,9 @@ import time
 import yt_dlp
 
 # ===== 設定 =====
-PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLGjeUzy1QRDCF5sL1V9drqDHL-quAOKmq"
-SAVE_FOLDER = r"Data Preparation\videos\source_videos\17"
+PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLGjeUzy1QRDDJh8UDReMiybGuEg6XSWTz"
+# PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLGjeUzy1QRDCF5sL1V9drqDHL-quAOKmq"
+SAVE_FOLDER = r"Data Preparation\videos\source_videos\23"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 BATCH_SIZE = 20                # 每批最多下載幾部
