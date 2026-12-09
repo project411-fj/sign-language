@@ -29,7 +29,7 @@ from ultralytics import YOLO
 MODELS = Path(__file__).resolve().parents[2] / "Data Preparation" / "models"
 HAND_MODEL = MODELS / "mediapipe_models" / "hand_landmarker.task"
 FACE_MODEL = MODELS / "mediapipe_models" / "face_landmarker.task"
-POSE_MODEL = MODELS / "Yolo_models" / "yolo26n-pose.pt"
+POSE_MODEL = next((Path(__file__).resolve().parent / "models" / "pose").glob("*.pt"))   # 目錄裡唯一的 YOLO pose .pt
 
 YOLO_DEVICE = "0"          # GPU 編號，或 "cpu"
 USE_HALF = True

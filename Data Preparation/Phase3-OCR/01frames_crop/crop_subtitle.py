@@ -23,7 +23,9 @@ crop_text.py 用固定的位置 (畫面下方 80.5%~88%) 裁字幕；part 13 以
     5. 停留 >= STILL_SEC 秒的文字一定不是字幕
     判斷錯的影片可以在 SUBTITLE_ROWS 手動指定字幕的高度範圍 (指定之後只看高度)。
 然後每句字幕的框 = 這句字幕在各格裡的文字框聯集，每個片段裁一個固定大小的區域 (所有字幕框的聯集，
-01EasOCR 一次送一批，圖要一樣大)，每一格只留下「當時那句字幕」的框，其他地方塗黑；沒有字幕的格整張黑。
+01EasOCR 一次送一批，圖要一樣大)。裁切區域整個保留，只把取樣 OCR 判成標題、人名的框塗黑 (當時的字幕框
+左右放寬到整個裁切區域，和標題框重疊的地方以字幕為準)：取樣 OCR 漏掉的字幕 (例如字認錯、信心值低) 也不會被塗黑，
+01EasOCR 逐格 OCR 時還讀得到。
 
 輸入：Data Preparation/videos/part_videos/<part>/<n>/<start>_<end>.mp4 (也讀 <n>/<範圍>/<start>_<end>.mp4)
 輸出：01frames_crop/<part>/<n>/<start>_<end>_frames.mp4   裁好的每一格存成一支影片 (第 k 格 = crop_text.py 的 frame_00000k.jpg)
@@ -51,6 +53,8 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parent / "STT_check"))
 import subtitle_ocr as so   # noqa: E402  讀字幕條、OCR、合併字幕的方法和參數 (TOP/LEFT、SAMPLE_SEC…) 沿用它的
 
+OLD_MIN_CONF = so.MIN_CONF   # 沒記錄門檻的舊 .lines.json 是用這個值做的
+
 # ========== 設定 ==========
 INPUT_ROOT = Path("Data Preparation") / "videos" / "part_videos"
 OUTPUT_ROOT = Path("Data Preparation") / "Phase3-OCR" / "01frames_crop"   # <part>/<n>/<start>_<end>_frames.mp4
@@ -68,9 +72,15 @@ PAD_X = 6            # 字幕框左右多留幾個像素 (字幕條畫面的像�
 PAD_Y = 2            # 上下多留幾個像素 (多留的邊不會超過相鄰的標題)
 DROP_TEXT = re.compile(r"^\s*日期")   # 不是字幕的行 (例如每集開頭的「日期 115年 9 月30日」)
 MARGIN = so.SAMPLE_SEC   # 字幕實際換句的時間在兩個取樣格之間：每句的框往前後多用這麼多秒，換句時兩句的框都留
+OCR_MIN_CONF = 0.1   # 取樣 OCR 的信心值門檻 (subtitle_ocr.py 是 0.3)：這裡只要知道「哪裡有字」，字認錯沒關係；
+                     # 0.3 會丟掉有認錯字的字幕 (例如「結合AI技術…」只有 0.15)，那段時間就整段塗黑。
+                     # 改了這個值，.lines.json 會自動重新 OCR
+HIDE_INSET_Y = 4     # 塗黑標題、人名的框上下各內縮幾個像素 (字幕條畫面的像素)：EasyOCR 的框比字大，
+                     # 和上下相鄰的字幕框會重疊幾個像素，內縮才不會塗到沒偵測到的字幕
 
 # ---- 分辨字幕 (更新頻率)
-METHOD = "rate-v2"   # 改了分辨方法時換掉這個名字，已經裁好的片段就會重做 (改下面的參數也會自動重做)
+METHOD = "rate-v3"   # 改了分辨方法時換掉這個名字，已經裁好的片段就會重做 (改下面的參數也會自動重做)
+                     # v3：保留字幕所在的整個裁切區域，只塗黑標題、人名 (v2 是只留偵測到的字幕框，其他塗黑)
 ROW_BIN = 0.004      # 分列：文字行的中心高度 (佔畫面高度) 先依這個間隔統計
 ROW_MIN_COUNT = 0.003   # 一個高度至少要有全部文字行的這個比例 (而且至少 3 行) 才算有一列 (零星的雜訊不算)
 ROW_GAP = 0.02       # 相鄰的高度相差不到這麼多就算同一列 (同一列字幕的中心高度會差一點點)
@@ -101,6 +111,7 @@ def sample_lines(reader, video):
     """→ {"fps", "width", "height", "sample_sec", "times": [秒], "samples": [[文字行, ...], ...]}
     文字行 = {"y": 中心高度, "h": 字高 (都是佔畫面高度的比例), "text", "px": [x1, y1, x2, y2] (字幕條畫面的像素)}"""
     samples, times, frames, meta = [], [], [], None
+    so.MIN_CONF = OCR_MIN_CONF                    # so.lines_of 用這個門檻丟掉低信心的字
 
     def flush():
         for (m, f), result in zip(frames, reader.readtext_batched([f for _, f in frames], batch_size=so.BATCH)):
@@ -120,7 +131,7 @@ def sample_lines(reader, video):
         raise RuntimeError("讀不到畫面")
     _, w, h, fps = so.video_info(video)
     return {"fps": str(fps), "width": w, "height": h, "sample_sec": meta["every"] / float(meta["fps"]),
-            "times": times, "samples": samples}
+            "min_conf": OCR_MIN_CONF, "times": times, "samples": samples}
 
 
 # ---------------------------------------------------------------- 2. 依更新頻率找出字幕列
@@ -248,7 +259,8 @@ def classify_rows(key, caches):
 def signature(key, rows):
     """判斷結果有關的設定：和已經裁好的片段記錄的不一樣就重做。"""
     return {"rows": [round(r["y"], 3) for r in rows], "manual": [list(x) for x in SUBTITLE_ROWS.get(key, [])],
-            "params": [LOCAL_SEC, MIN_SWITCHES, SYNC_SEC, SUB_MIN_RATE, SUB_REL_RATE, STILL_SEC, MIN_ROW_SEC, MIN_ROW_FRAC]}
+            "params": [LOCAL_SEC, MIN_SWITCHES, SYNC_SEC, SUB_MIN_RATE, SUB_REL_RATE, STILL_SEC, MIN_ROW_SEC, MIN_ROW_FRAC,
+                       OCR_MIN_CONF, HIDE_INSET_Y]}
 
 
 def save_rows(path, key, rows, caches):
@@ -309,6 +321,12 @@ def build_info(cache):
     subs = so.segments(texts, times, times[-1] + sample_sec) if times else []
 
     bx, by, sx, sy = band_geometry(w, h)
+
+    def to_frame(x1, y1, x2, y2):
+        """字幕條畫面的像素框 → 原畫面的像素框"""
+        return [max(0, int(bx + x1 / sx)), max(0, int(by + y1 / sy)),
+                min(w, int(np.ceil(bx + x2 / sx))), min(h, int(np.ceil(by + y2 / sy)))]
+
     out = []
     for start, end, text, _ in subs:
         if DROP_TEXT.search(text):
@@ -333,10 +351,28 @@ def build_info(cache):
                 y2 = min(y2, (bottom + t[1]) / 2 if t[1] < bottom else t[1])
             else:                                         # 在上面
                 y1 = max(y1, (top + t[3]) / 2 if t[3] > top else t[3] + 1)
-        box = [max(0, int(bx + x1 / sx)), max(0, int(by + y1 / sy)),
-               min(w, int(np.ceil(bx + x2 / sx))), min(h, int(np.ceil(by + y2 / sy)))]
-        out.append({"start": round(start, 3), "end": round(end, 3), "text": text, "box": box})
-    return {"fps": cache["fps"], "width": w, "height": h, "subs": out}
+        out.append({"start": round(start, 3), "end": round(end, 3), "text": text, "box": to_frame(x1, y1, x2, y2)})
+
+    # 要塗黑的字：標題、人名 (和 DROP_TEXT 的行)，同一段文字的各格框取聯集，時間前後多 MARGIN 秒
+    groups = {}
+    for k, lines in enumerate(samples):
+        for i, l in enumerate(lines):
+            if not (l["title"] or DROP_TEXT.search(l["text"])):
+                continue
+            key = id(l["seg"]) if l.get("seg") is not None else (k, i)
+            g = groups.setdefault(key, {"first": k, "text": l["text"], "px": list(l["px"])})
+            g["last"] = k
+            g["px"] = [min(g["px"][0], l["px"][0]), min(g["px"][1], l["px"][1]),
+                       max(g["px"][2], l["px"][2]), max(g["px"][3], l["px"][3])]
+    hides = []
+    for g in groups.values():
+        px = g["px"]
+        if px[3] - px[1] <= 2 * HIDE_INSET_Y:
+            continue
+        hides.append({"start": round(times[g["first"]] - MARGIN, 3), "end": round(times[g["last"]] + MARGIN, 3),
+                      "text": g["text"],
+                      "box": to_frame(px[0] - PAD_X, px[1] + HIDE_INSET_Y, px[2] + PAD_X, px[3] - HIDE_INSET_Y)})
+    return {"fps": cache["fps"], "width": w, "height": h, "subs": out, "hides": hides}
 
 
 # ---------------------------------------------------------------- 2. 裁切每一格
@@ -400,14 +436,22 @@ def encode_frames(video, info, out_path, codec_args):
     y1 = min(s["box"][1] for s in subs) // 2 * 2
     x2 = min(w, (max(s["box"][2] for s in subs) + 1) // 2 * 2)
     y2 = min(h, (max(s["box"][3] for s in subs) + 1) // 2 * 2)
-    # 每句的框換成裁切後畫面的座標
-    spans = [(s["start"] - MARGIN, s["end"] + MARGIN,
-              ((s["box"][0] - x1) * SCALE, (s["box"][1] - y1) * SCALE,
-               (s["box"][2] - x1) * SCALE, (s["box"][3] - y1) * SCALE)) for s in subs]
-
     fps = Fraction(info["fps"])
     codec = so.video_info(video)[0]
     ow, oh = (x2 - x1) * SCALE, (y2 - y1) * SCALE
+
+    def local(box, full_width=False):
+        """原畫面的框 → 裁切後畫面的框 (限制在畫面內)；full_width：左右用整個裁切區域"""
+        bx1, by1, bx2, by2 = ((box[0] - x1) * SCALE, (box[1] - y1) * SCALE, (box[2] - x1) * SCALE, (box[3] - y1) * SCALE)
+        if full_width:
+            bx1, bx2 = 0, ow
+        return max(0, bx1), max(0, by1), min(ow, bx2), min(oh, by2)
+
+    # 字幕：左右用整個裁切區域的寬度 (換句時新的長字幕不會被前一句的短框切掉)
+    spans = [(s["start"] - MARGIN, s["end"] + MARGIN, local(s["box"], True)) for s in subs]
+    # 標題、人名：和裁切區域有重疊的才要塗
+    hides = [(s["start"], s["end"], b) for s in info.get("hides", []) for b in [local(s["box"])]
+             if b[2] > b[0] and b[3] > b[1]]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     temp = out_path.with_name(out_path.stem + ".tmp.mp4")
     enc = subprocess.Popen(
@@ -421,22 +465,28 @@ def encode_frames(video, info, out_path, codec_args):
                              daemon=True)
     drain.start()
 
-    black = np.empty((oh * 3 // 2, ow), np.uint8)       # NV12 的黑色：Y = 16、U = V = 128 (tv range)
-    black[:oh], black[oh:] = 16, 128
+    def planes(box):
+        """裁切後畫面的框 → NV12 裡 Y 和 UV (半高、U V 交錯) 的範圍"""
+        bx1, by1, bx2, by2 = box
+        return ((slice(by1, by2), slice(bx1, bx2)),
+                (slice(oh + by1 // 2, oh + (by2 + 1) // 2), slice(bx1 // 2 * 2, (bx2 + 1) // 2 * 2)))
+
     n = 0
-    first = 0                                            # spans 依時間排序；first 之前的都已經過了
     try:
         for n, frame in enumerate(read_frames(video, codec, w, h, (x1, y1, x2, y2)), 1):
             t = (n - 1) / float(fps)
-            while first < len(spans) and spans[first][1] <= t:
-                first += 1
-            masked = black.copy()                        # 沒有字幕的格整張黑
-            for s, e, (bx1, by1, bx2, by2) in spans[first:first + 3]:
+            covered = [b for s, e, b in hides if s <= t < e]
+            if not covered:                              # 沒有標題、人名：整個裁切區域原樣保留
+                enc.stdin.write(frame.tobytes())
+                continue
+            masked = frame.copy()
+            for b in covered:                            # 塗黑標題、人名 (NV12 的黑色：Y = 16、U = V = 128)
+                (ys, xs), (us, uxs) = planes(b)
+                masked[ys, xs], masked[us, uxs] = 16, 128
+            for s, e, b in spans:                        # 當時的字幕框放回原畫面 (標題框和字幕框重疊的地方以字幕為準)
                 if s <= t < e:
-                    masked[by1:by2, bx1:bx2] = frame[by1:by2, bx1:bx2]                       # Y
-                    u1, u2 = oh + by1 // 2, oh + (by2 + 1) // 2                                # UV：半高、
-                    c1, c2 = bx1 // 2 * 2, (bx2 + 1) // 2 * 2                                  # U、V 交錯
-                    masked[u1:u2, c1:c2] = frame[u1:u2, c1:c2]
+                    (ys, xs), (us, uxs) = planes(b)
+                    masked[ys, xs], masked[us, uxs] = frame[ys, xs], frame[us, uxs]
             enc.stdin.write(masked.tobytes())
         enc.stdin.close()
     except Exception:
@@ -470,7 +520,7 @@ def ocr_clip(part, video, state):
     """一個片段的 OCR 結果：做過就讀檔，沒做過就 OCR 再存檔；失敗 → None"""
     path = BOX_ROOT / part / so.clip_number(video) / f"{video.stem}.lines.json"
     cache = load_json(path)
-    if cache is not None:
+    if cache is not None and cache.get("min_conf", OLD_MIN_CONF) <= OCR_MIN_CONF:   # 門檻較高時做的要重新 OCR
         state["ocr_skipped"] += 1
         return cache
     if state["reader"] is None:

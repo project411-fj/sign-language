@@ -30,8 +30,13 @@ def init_mediapipe():
     os.dup2(devnull, 2)
 
 
-def run_landmarker(input_path, output_path, create_landmarker, extract):
-    """逐格丟進 MediaPipe (VIDEO 模式)，每格用 extract(result, width, height) 轉成向量，存成 (格數, 維度) 的 .npy。"""
+def run_landmarkers(input_path, jobs):
+    """影片只解碼一次，每格同時丟給多個 MediaPipe landmarker (VIDEO 模式)。
+
+    jobs：[(output_path, create_landmarker, extract), ...]，每格用 extract(result, width, height) 轉成向量，
+    各自存成 (格數, 維度) 的 .npy。任何一個失敗就都不存，下次會整支重做。
+    """
+    import contextlib
     import mediapipe as mp
 
     capture = cv2.VideoCapture(str(input_path))
@@ -39,9 +44,10 @@ def run_landmarker(input_path, output_path, create_landmarker, extract):
         raise RuntimeError(f"無法開啟影片：{input_path}")
     fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
 
-    all_frames = []
+    all_frames = [[] for _ in jobs]
     try:
-        with create_landmarker() as landmarker:
+        with contextlib.ExitStack() as stack:
+            landmarkers = [stack.enter_context(create()) for _, create, _ in jobs]
             frame_idx = 0
             while True:
                 success, frame = capture.read()
@@ -50,16 +56,22 @@ def run_landmarker(input_path, output_path, create_landmarker, extract):
                 height, width = frame.shape[:2]
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
-                result = landmarker.detect_for_video(image, int(frame_idx * 1000 / fps))
-                all_frames.append(extract(result, width, height))
+                timestamp = int(frame_idx * 1000 / fps)
+                for landmarker, (_, _, extract), frames in zip(landmarkers, jobs, all_frames):
+                    frames.append(extract(landmarker.detect_for_video(image, timestamp), width, height))
                 frame_idx += 1
     finally:
         capture.release()
 
-    if not all_frames:
+    if not all_frames[0]:
         raise RuntimeError(f"影片沒有任何 frame：{input_path}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    np.save(output_path, np.stack(all_frames).astype(np.float32))
+    for (output_path, _, _), frames in zip(jobs, all_frames):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(output_path, np.stack(frames).astype(np.float32))
+
+
+def run_landmarker(input_path, output_path, create_landmarker, extract):
+    run_landmarkers(input_path, [(output_path, create_landmarker, extract)])
 
 
 # ======================================================================== 手 (每格 128 維)
@@ -90,7 +102,7 @@ def hand_frame(result, width, height):
     return np.concatenate([hands.reshape(-1), present])
 
 
-def hand_video(input_path, output_path):
+def hand_job(output_path):
     import mediapipe as mp
 
     options = mp.tasks.vision.HandLandmarkerOptions(
@@ -101,8 +113,11 @@ def hand_video(input_path, output_path):
         min_hand_presence_confidence=0.5,
         min_tracking_confidence=0.5,
     )
-    run_landmarker(input_path, output_path,
-                   lambda: mp.tasks.vision.HandLandmarker.create_from_options(options), hand_frame)
+    return output_path, lambda: mp.tasks.vision.HandLandmarker.create_from_options(options), hand_frame
+
+
+def hand_video(input_path, output_path):
+    run_landmarkers(input_path, [hand_job(output_path)])
 
 
 # ======================================================================== 臉 (每格 136 維)
@@ -152,7 +167,7 @@ def face_frame(result, width, height):
     return output
 
 
-def face_video(input_path, output_path):
+def face_job(output_path):
     import mediapipe as mp
 
     options = mp.tasks.vision.FaceLandmarkerOptions(
@@ -165,8 +180,21 @@ def face_video(input_path, output_path):
         output_face_blendshapes=True,
         output_facial_transformation_matrixes=True,
     )
-    run_landmarker(input_path, output_path,
-                   lambda: mp.tasks.vision.FaceLandmarker.create_from_options(options), face_frame)
+    return output_path, lambda: mp.tasks.vision.FaceLandmarker.create_from_options(options), face_frame
+
+
+def face_video(input_path, output_path):
+    run_landmarkers(input_path, [face_job(output_path)])
+
+
+def hand_face_video(input_path, hand_output, face_output):
+    """手和臉一起跑，影片只解碼一次；不需要的那個傳 None。"""
+    jobs = []
+    if hand_output is not None:
+        jobs.append(hand_job(hand_output))
+    if face_output is not None:
+        jobs.append(face_job(face_output))
+    run_landmarkers(input_path, jobs)
 
 
 # ======================================================================== 身體 (每格 28 維)

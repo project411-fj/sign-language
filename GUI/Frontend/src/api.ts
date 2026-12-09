@@ -18,6 +18,27 @@ export interface TranslateResult {
   seconds: number;
 }
 
+export interface HistoryItem {
+  id: string;             // 工作編號 (job_id)
+  name: string;           // 影片檔名
+  time: number;           // 完成時間 (毫秒)
+  video: boolean;         // 後端有沒有保存影片 (有的話用 videoUrl 播放)
+  result: TranslateResult;
+}
+
+// 最近幾次的翻譯結果，存在後端，所有裝置共用
+export async function fetchHistory(): Promise<HistoryItem[]> {
+  const res = await fetch("/api/history");
+  if (!res.ok) throw new Error(`伺服器錯誤 (${res.status})`);
+  return res.json();
+}
+
+export const videoUrl = (id: string) => `/api/videos/${id}`;
+
+export async function clearHistory(): Promise<void> {
+  await fetch("/api/history", { method: "DELETE" });
+}
+
 export interface Step {
   name: string;
   progress: number;       // 0~1
@@ -38,7 +59,7 @@ interface Job {
 }
 
 const POLL_MS = 500;
-const BACKEND_STEPS = ["找手語員", "抽取關鍵點", "切句與辨識", "造句"];
+const BACKEND_STEPS = ["判斷節目片段", "找手語員", "抽取關鍵點", "切句與辨識", "造句"];   // 跟 app.py 的 STEPS 對應
 
 function upload(file: File, onProgress: (p: number) => void): Promise<string> {
   // fetch 拿不到上傳進度，所以用 XMLHttpRequest
@@ -59,7 +80,7 @@ function upload(file: File, onProgress: (p: number) => void): Promise<string> {
   });
 }
 
-export async function translateVideo(file: File, onProgress: (p: Progress) => void): Promise<TranslateResult> {
+export async function translateVideo(file: File, onProgress: (p: Progress) => void): Promise<string> {
   const steps: Step[] = [{ name: "上傳影片", progress: 0 }, ...BACKEND_STEPS.map((name) => ({ name, progress: 0 }))];
   onProgress({ steps, current: 0, queued: false });
 
@@ -77,7 +98,7 @@ export async function translateVideo(file: File, onProgress: (p: Progress) => vo
 
     const all = [steps[0], ...job.steps];
     onProgress({ steps: all, current: job.step + 1, queued: job.status === "queued" });
-    if (job.status === "done" && job.result) return job.result;
+    if (job.status === "done" && job.result) return jobId;   // 結果已經存進後端的紀錄 (fetchHistory)
     if (job.status === "error") throw new Error(job.error ?? "處理失敗");
     await new Promise((r) => setTimeout(r, POLL_MS));
   }

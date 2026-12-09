@@ -73,34 +73,63 @@ class SignKeywordCTC(nn.Module):
         return logits, self.ctc_head(h).float()
 
 
+def export_bundle(config_path=DEFAULT_CONFIG, out_path=None):
+    """把 demo_config.json 和它指到的權重 (stage2、stage1)、正規化 mean/std 打包成單一 .pt
+    (預設存成同一個資料夾的 keyword_model.pt)。KeywordPredictor 直接讀這個檔案就能推論，GUI 後端用的就是它。"""
+    config_path = Path(config_path)
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    base = config_path.parent
+    norm = np.load(base / cfg["norm_file"])
+    ens = cfg.get("ensemble")
+    bundle = {
+        "config": cfg,
+        "mean": torch.from_numpy(norm["mean"]),
+        "std": torch.from_numpy(norm["std"]),
+        "stage2": torch.load(base / cfg["checkpoint"], map_location="cpu"),
+        "stage1": torch.load(base / ens["checkpoint"], map_location="cpu") if ens else None,
+    }
+    out_path = Path(out_path) if out_path else base / "keyword_model.pt"
+    torch.save(bundle, out_path)
+    return out_path
+
+
 class KeywordPredictor:
     def __init__(self, config_path=DEFAULT_CONFIG, device=None):
+        """config_path：demo_config.json，或 export_bundle() 打包的單一 .pt。"""
         config_path = Path(config_path)
         if not config_path.exists():
             raise FileNotFoundError(f"找不到 {config_path}：請先執行 data_train.ipynb 產生設定檔")
-        cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        base = config_path.parent
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        if config_path.suffix == ".pt":
+            bundle = torch.load(config_path, map_location=self.device, weights_only=True)
+            cfg = bundle["config"]
+            self.mean, self.std = bundle["mean"].cpu().numpy(), bundle["std"].cpu().numpy()
+            stage2, stage1 = bundle["stage2"], bundle["stage1"]
+        else:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            base = config_path.parent
+            norm = np.load(base / cfg["norm_file"])
+            self.mean, self.std = norm["mean"], norm["std"]
+            ens = cfg.get("ensemble")
+            stage2 = torch.load(base / cfg["checkpoint"], map_location=self.device)
+            stage1 = torch.load(base / ens["checkpoint"], map_location=self.device) if ens else None
         self.cfg = cfg
         self.keywords = cfg["keywords"]
         self.threshold = cfg["threshold"]
         self.max_words = cfg["max_words"]
         self.show_words = cfg.get("show_words", 5)
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-
-        norm = np.load(base / cfg["norm_file"])
-        self.mean, self.std = norm["mean"], norm["std"]
         m = cfg["model"]
 
-        def load(n_outputs, checkpoint):
+        def load(n_outputs, state_dict):
             model = SignKeywordCTC(n_outputs, cfg["feat_dim"], m["d_model"], m["n_heads"],
                                    m["enc_layers"], m["ff_dim"], m["dropout"]).to(self.device)
-            model.load_state_dict(torch.load(base / checkpoint, map_location=self.device))
+            model.load_state_dict(state_dict)
             return model.eval()
 
-        self.model = load(len(self.keywords), cfg["checkpoint"])
+        self.model = load(len(self.keywords), stage2)
         # 集成：第一階段模型 (候選詞較多) 的分類層分數，取出最終詞彙對應的欄位，跟第二階段平均
         ens = cfg.get("ensemble")
-        self.stage1 = load(ens["n_keywords"], ens["checkpoint"]) if ens else None
+        self.stage1 = load(ens["n_keywords"], stage1) if ens else None
         self.stage1_columns = torch.tensor(ens["columns"], device=self.device) if ens else None
 
     # ------------------------------------------------------------ 前處理 (跟訓練時的驗證 / 測試相同，不做資料增強)

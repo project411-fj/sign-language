@@ -15,10 +15,11 @@ INPUT_ROOT = Path("Data Preparation/videos/part_videos")       # part_videos/<pa
 OUTPUT_ROOT = Path("Data Preparation/videos/keypoint_videos")  # keypoint_videos/<part>/<n>/<start>_<end>_upper_body.mp4
 SKIP_EXISTING = True   # 已經裁切過的影片就跳過 (輸入 all 時不會把舊的 part 全部重做一次)；要重做就改成 False
 
-PERSON_MODEL = r"Data Preparation\models\Yolo_models\person.pt"
+# 只用 pose 模型：整張畫面直接跑 pose，同時得到人的框和 hip 關鍵點
+# (以前先用 person.pt (yolo26x) 找人再裁圖跑 pose；person.pt 常漏掉打手語的主播，
+#  存在率不到 90% 被略過，而且是最慢的一步。實測 33 支影片：28/33 → 33/33，快約 2.6 倍)
 POSE_MODEL = r"Data Preparation\models\Yolo_models\yolo26n-pose.pt"
 
-PERSON_CONF = 0.5
 POSE_CONF = 0.5
 KEYPOINT_CONF = 0.5
 
@@ -26,7 +27,6 @@ BATCH_SIZE = 32
 FRAME_STRIDE = 3     # 分析時每 N 幀取 1 幀（ROI 是統計值，不需要逐幀）
 QUANTIZE = 16        # GPU 上用 FP16 推論（32 = FP32）
 PREFETCH = 2         # 預讀幾批幀，讓解碼和 GPU 推論同時進行
-POSE_MAX_SIDE = 640  # 暫存給 pose 的裁切圖最長邊（pose 輸入本來就是 640，縮小可省記憶體）
 
 # 裁切輸出改用 ffmpeg（需在 PATH 中）
 MAX_WORKERS = 2      # ffmpeg 本身就是多執行緒，同時跑 2 支通常足夠
@@ -65,18 +65,15 @@ def box_area(box):
     return (box[2] - box[0]) * (box[3] - box[1])
 
 
-def hip_roi(box, scale, pose_result):
-    """以 hip 11、12 算出原圖上的上半身 ROI（scale 為裁切圖的縮放比例）。"""
-    keypoints = pose_result.keypoints.data
-    if len(keypoints) == 0:
-        return None
-    left_hip, right_hip = keypoints[0][11].tolist(), keypoints[0][12].tolist()
+def hip_roi(box, keypoints):
+    """以 hip 11、12 (原圖座標) 算出原圖上的上半身 ROI；hip 信心度不足回傳 None。"""
+    left_hip, right_hip = keypoints[11], keypoints[12]
     if min(left_hip[2], right_hip[2]) < KEYPOINT_CONF:
         return None
 
     x1, y1, x2, y2 = box
     width, height = x2 - x1, y2 - y1
-    bottom = y1 + max(left_hip[1], right_hip[1]) / scale + height * BOTTOM_PADDING_RATIO
+    bottom = max(left_hip[1], right_hip[1]) + height * BOTTOM_PADDING_RATIO
     side = width * SIDE_PADDING_RATIO
     return x1 - side, y1, x2 + side, bottom
 
@@ -125,56 +122,47 @@ def prefetch_batches(cap):
         yield frames, read
 
 
-def analyze_video(video, person_model, pose_model, bar):
+def analyze_video(video, pose_model, bar):
     cap = cv2.VideoCapture(str(video))
+    # 沒有影像串流的檔案 (例如 start == end 切出來、只剩音訊的 mp4)，cap.grab() 會永遠卡住，要先擋掉
+    if cap.get(cv2.CAP_PROP_FRAME_COUNT) <= 0 or cap.get(cv2.CAP_PROP_FRAME_WIDTH) <= 0:
+        cap.release()
+        raise RuntimeError("沒有影像串流 (可能是長度 0 的片段)")
     bar.reset(total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
     frame_count, sampled = 0, 0
-    crops = {name: [] for name in REGIONS}  # 每區域：(裁切圖, 原圖框, 縮放比例)
+    present = {name: 0 for name in REGIONS}   # 每區域有人的取樣幀數
+    samples = {name: [] for name in REGIONS}  # 每區域的 hip ROI
 
-    # 第一步：person 偵測，每個區域挑面積最大的人，先把裁切圖存起來
+    # 整張畫面跑 pose：每個區域挑面積最大的人，用它的 hip 關鍵點算 ROI
     for frames, read in prefetch_batches(cap):
         height, width = frames[0].shape[:2]
-        results = person_model(frames, conf=PERSON_CONF, quantize=QUANTIZE, verbose=False)
-        for frame, result in zip(frames, results):
+        results = pose_model(frames, conf=POSE_CONF, quantize=QUANTIZE, verbose=False)
+        for result in results:
+            boxes = result.boxes.xyxy.tolist()
+            if not boxes:
+                continue
+            keypoints = result.keypoints.data.tolist()
             best = {}
-            for box in result.boxes.xyxy.tolist():
+            for box, kps in zip(boxes, keypoints):
                 region = region_of(box, width)
-                if region and (region not in best or box_area(box) > box_area(best[region])):
-                    best[region] = box
-            for region, box in best.items():
-                x1, y1, x2, y2 = map(int, box)
-                crop = frame[y1:y2, x1:x2]
-                scale = min(1.0, POSE_MAX_SIDE / max(crop.shape[:2]))
-                if scale < 1:
-                    crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-                else:
-                    crop = crop.copy()  # 不 copy 的話 view 會讓整張原圖留在記憶體
-                crops[region].append((crop, (x1, y1, x2, y2), scale))
+                if region and (region not in best or box_area(box) > box_area(best[region][0])):
+                    best[region] = (box, kps)
+            for region, (box, kps) in best.items():
+                present[region] += 1
+                roi = hip_roi(box, kps)
+                if roi:
+                    samples[region].append(roi)
 
         sampled += len(frames)
         frame_count += read
         update_progress(bar, read)
     cap.release()
 
-    ratios = {name: len(crops[name]) / sampled for name in REGIONS}
+    ratios = {name: present[name] / sampled for name in REGIONS}
     region = max(ratios, key=ratios.get)
-    if ratios[region] < PRESENCE_THRESHOLD:
+    if ratios[region] < PRESENCE_THRESHOLD or not samples[region]:
         return frame_count, ratios, None
-
-    # 第二步：只對勝出的區域跑 pose
-    items = crops[region]
-    samples = []
-    for i in range(0, len(items), BATCH_SIZE):
-        chunk = items[i:i + BATCH_SIZE]
-        results = pose_model([crop for crop, _, _ in chunk], conf=POSE_CONF, quantize=QUANTIZE, verbose=False)
-        for (_, box, scale), result in zip(chunk, results):
-            roi = hip_roi(box, scale, result)
-            if roi:
-                samples.append(roi)
-
-    if not samples:
-        return frame_count, ratios, None
-    return frame_count, ratios, square_roi(samples, width, height)
+    return frame_count, ratios, square_roi(samples[region], width, height)
 
 
 def crop_video(video, output, roi):
@@ -204,7 +192,7 @@ def parse_parts(answer):
     return [p.strip() for p in answer.split(",") if p.strip()]
 
 
-def run_part(part, person_model, pose_model):
+def run_part(part, pose_model):
     input_dir = INPUT_ROOT / part
     output_dir = OUTPUT_ROOT / part
     failed_log = Path(__file__).parent / f"failed_part_{part}.txt"
@@ -240,7 +228,7 @@ def run_part(part, person_model, pose_model):
             relative = video.relative_to(input_dir)
             sub_bar.set_description_str(relative.as_posix())
             try:
-                frame_count, ratios, roi = analyze_video(video, person_model, pose_model, sub_bar)
+                frame_count, ratios, roi = analyze_video(video, pose_model, sub_bar)
             except Exception as exc:
                 failed.append((relative, f"分析失敗：{exc}"))
                 tqdm.write(f"{relative.as_posix()}：分析失敗，跳過")
@@ -288,10 +276,9 @@ def main():
         print("沒有輸入 part")
         return
     print(f"要處理的 part：{'、'.join(parts)}")
-    person_model = YOLO(PERSON_MODEL)      # 模型只載入一次，所有 part 共用
-    pose_model = YOLO(POSE_MODEL)
+    pose_model = YOLO(POSE_MODEL)          # 模型只載入一次，所有 part 共用
     for part in parts:
-        run_part(part, person_model, pose_model)
+        run_part(part, pose_model)
 
 
 if __name__ == "__main__":

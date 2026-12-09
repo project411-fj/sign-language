@@ -7,16 +7,21 @@ from pathlib import Path
 from tqdm import tqdm
 
 # ========== 設定 ==========
-# 要處理的影片：直接寫 .mp4 的路徑 → 裁切範圍 (TOP, BOTTOM, LEFT, RIGHT)；範圍寫 None 就用下面的預設值
+# 執行後輸入 part：「13」、「13,14」、「13-15」或「all」→ 處理 source_videos/<part>/ 底下所有 .mp4，全部用下面的預設範圍
+#   (不建 part_videos 的範圍資料夾，因為預設範圍是字幕條，不是手語員的位置)
+# 直接按 Enter → 只處理 VIDEOS 列出的影片
+# VIDEOS：.mp4 的路徑 → 裁切範圍 (TOP, BOTTOM, LEFT, RIGHT)；範圍寫 None 就用下面的預設值 (也不建範圍資料夾)
 #   輸出到 OUTPUT_ROOT/<影片所在資料夾名稱>/<檔名>_frames/，例如 source_videos/13/1.mp4 → 01frames_crop/13/1_frames/
 #   (02style.py 依這個結構找對應的影片，所以影片請放在 source_videos/<part>/ 底下)
+SOURCE_ROOT = Path("Data Preparation") / "videos" / "source_videos"
 VIDEOS = {
-    r"Data Preparation\videos\source_videos\13\1.mp4": (0.20, 0.73,0.10, 0.33),
-    r"Data Preparation\videos\source_videos\13\3.mp4": (0.20, 0.75,0.63, 1.00)
+    #r"Data Preparation\videos\source_videos\13\1.mp4": (0.20, 0.73,0.10, 0.33),
+    #r"Data Preparation\videos\source_videos\13\3.mp4": (0.20, 0.75,0.63, 1.00)
 }
 OUTPUT_ROOT = Path("Data Preparation") / "Phase1-filter" / "01frames_crop"
-# STT 路徑：同時建好 part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/ (例如 13/1/0.20_0.73_0.10_0.33/)，
+# STT 路徑：VIDEOS 有寫範圍的影片，同時建好 part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/ (例如 13/1/0.20_0.73_0.10_0.33/)，
 # 03clipV2_13~.py 會把片段剪到這個資料夾，Phase4 STT/01cropV2.py 再依資料夾名稱的範圍裁出手語員
+# (OCR 路徑不能有這個資料夾，Phase5 OCR 的程式會把有範圍資料夾的 part 當成 STT 路徑跳過)
 PART_VIDEOS_ROOT = Path("Data Preparation") / "videos" / "part_videos"
 
 WORKERS = 1       # 同時處理幾支影片（ffmpeg 本身也是多執行緒）
@@ -167,14 +172,49 @@ def crop(input_path, box):
         slots.put(pos)
 
 
+def parse_parts(text):
+    """「13」、「13,14」、「13 14」、「13-15」或混用 (「13, 16-18」)；「all」= source_videos 裡所有 part。照輸入順序、去掉重複。"""
+    if text.strip().lower() == "all":
+        return sorted((p.name for p in SOURCE_ROOT.iterdir() if p.is_dir() and p.name.isdigit()), key=int)
+    parts = []
+    for item in text.replace("，", ",").replace(",", " ").split():
+        if "-" in item:
+            a, b = (int(x) for x in item.split("-", 1))
+            parts += [str(i) for i in range(a, b + 1)]
+        else:
+            parts.append(item)
+    return list(dict.fromkeys(parts))
+
+
+def videos_of_parts(parts):
+    """source_videos/<part>/*.mp4 → {路徑: None} (None = 用預設範圍)，依影片編號排序"""
+    videos = {}
+    for part in parts:
+        found = sorted((SOURCE_ROOT / part).glob("*.mp4"), key=lambda p: (len(p.stem), p.stem))
+        if not found:
+            print(f"part {part}：{SOURCE_ROOT / part} 裡沒有 .mp4 (跳過)")
+        videos.update({p: None for p in found})
+    return videos
+
+
 if __name__ == "__main__":
-    videos = {Path(p): box for p, box in VIDEOS.items()}
+    text = input("part (例如 13、13,14、13-15 或 all；直接按 Enter = 用 VIDEOS): ").strip()
+    if text:
+        videos = videos_of_parts(parse_parts(text))
+        print(f"共 {len(videos)} 支影片，範圍用預設值 {box_name((TOP, BOTTOM, LEFT, RIGHT))}")
+    else:
+        videos = {Path(p): box for p, box in VIDEOS.items()}
+    if not videos:
+        raise SystemExit("沒有要處理的影片")
     missing = [p for p in videos if not p.is_file()]
     if missing:
         raise FileNotFoundError("找不到這些影片：\n" + "\n".join(f"  {p}" for p in missing))
     for p, box in videos.items():          # 先檢查全部的範圍，避免跑到一半才發現設定錯誤
         crop_box(p, box)
     for p, box in videos.items():
+        if box is None:                    # 預設範圍是字幕條，不是手語員：不建範圍資料夾
+            print(f"{p} → {output_dir_of(p)}")
+            continue
         clip_dir = make_clip_dir(p, crop_box(p, box))
         print(f"{p} → {output_dir_of(p)}，片段資料夾 {clip_dir}")
 

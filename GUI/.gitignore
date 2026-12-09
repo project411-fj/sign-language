@@ -3,3 +3,6 @@ Frontend/dist/
 Frontend/*.tsbuildinfo
 Backend/uploads/
 __pycache__/
+Backend/models/**/*.pt
+Backend/history.json
+Backend/videos/
