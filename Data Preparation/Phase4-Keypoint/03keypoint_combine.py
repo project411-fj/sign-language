@@ -1,18 +1,3 @@
-"""合併關鍵點：手 + 身體 + 臉 → 02combined (每格 292 維)。
-
-輸入 (Keypoint_output/)：
-    01hand/<part>/   02keypoint_hand.py 的輸出，每格 128 維 (雙手 126 + 是否偵測到 2)
-    01pose/<part>/   02keypoint_pose.py 的輸出，每格 28 維 (9 點 x,y,信心值 + 是否偵測到)
-    01face/<part>/   02keypoint_face.py 的輸出，每格 136 維
-
-輸出 02combined/<part>/，每格 292 維：
-    0:128    手 (左手 0:63、右手 63:126、是否偵測到 126/127)
-    128:156  身體 9 點 (x, y, 信心值) + 是否偵測到 (155)
-    156:208  52 個表情分數
-    208:288  嘴唇 40 點 (x, y)
-    288:291  頭部轉向 (pitch, yaw, roll)
-    291      是否偵測到臉
-"""
 from pathlib import Path
 
 import numpy as np

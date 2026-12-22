@@ -5,7 +5,7 @@ import numpy as np
 
 # npy_check.py 在 Data Preparation\tools\，往上一層就是 Data Preparation
 ROOT = Path(__file__).resolve().parents[1]
-SEG_DIR = ROOT / "Phase5-Pause" / "output" / "03segments"
+SEG_DIR = ROOT.parent / "Data" / "03segments"      # 訓練資料放在 repo 根目錄的 Data/
 SAMPLE = 2000
 
 files = sorted(SEG_DIR.glob("*/*/*.npy"))
@@ -24,7 +24,6 @@ print(f"雙手都缺漏：{(~left & ~right).mean():.1%}")
 print(f"pose 缺漏：{1 - pose.mean():.1%}")
 
 
-# ---------------------------------------------------------------- 左手缺漏是真的放下，還是漏偵測？
 # pose 9 點 (x, y, 信心值)：3 左肘、4 右肘、5 左腕、6 右腕；y 越小越上面
 def raised(wrist, elbow):
     wy, wc = a[:, 128 + 3 * wrist + 1], a[:, 128 + 3 * wrist + 2]
@@ -44,7 +43,6 @@ print(f"\n只缺左手的格數：{miss_left_only.sum()}")
 print(f"  其中 pose 看到兩隻手腕都舉起來：{ratio(miss_left_only & both_up, miss_left_only):.1%}")
 print(f"  (對照) 雙手都偵測到的格中，兩隻手腕都舉起來：{ratio(both_hands & both_up, both_hands):.1%}")
 
-# ---------------------------------------------------------------- 依 part 分開看
 print("\n各 part 的左手缺漏：")
 parts = np.concatenate([[f.relative_to(SEG_DIR).parts[0]] * len(np.load(f, mmap_mode="r")) for f in picked])
 for p in sorted(set(parts), key=lambda x: (len(x), x)):

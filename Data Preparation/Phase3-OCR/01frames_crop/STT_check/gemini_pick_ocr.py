@@ -1,17 +1,3 @@
-"""把 subtitle_ocr.py 截下來的字幕圖送給 Gemini OCR，每個 <n> 存成一份「字幕文字庫」。
-
-輸入：output/pick_frames/<part>/<n>/*.jpg   字幕截圖 (subtitle_ocr.py 的輸出；只用圖，不讀字幕 csv)
-輸出：output_gemini/<part>/<n>.csv           這支影片 (<n>) 的字幕文字庫
-      只有一欄 text，每列一行字幕，依截圖順序、去掉重複和空白；沒有時間 (文字庫不分時間)。
-      Phase2 02gemini_correct.py 用它當文字庫修正同一個 <n> 的 STT 錯字。
-      output_gemini/sheets/<part>/<n>.jpg：送給 Gemini 的拼接圖 (SAVE_SHEETS = True 時存，方便檢查)
-
-送法：每個 <n> 的所有字幕截圖由上到下 (排成 COLUMNS 欄) 拼成「一張圖」，截圖之間用深灰色隔開；
-一次請求送 N_PER_REQUEST 個 <n> (= N_PER_REQUEST 張圖)，Gemini 對每張圖回傳讀到的字幕行。
-一次送太多、Gemini 失敗或漏讀太多行時，會自動把這次的圖切成兩半 (一張圖太大就把截圖分兩半重新拼圖) 重送。
-
-執行後輸入 part：「13」、「13,14」或「all」。已經有輸出的 <n> 會跳過；中斷後重新執行會從還沒做完的繼續。
-"""
 import csv
 import json
 import time
@@ -22,7 +8,6 @@ import numpy as np
 from google import genai
 from google.genai import types
 
-# ========== 設定 ==========
 API_KEY = ""          # 在這裡貼上 Gemini API key；留空就讀環境變數 GEMINI_API_KEY
                       # 注意：填了 key 之後不要 commit / push 到 GitHub (公開的 key 會被盜用)
 
@@ -63,7 +48,6 @@ RESPONSE_SCHEMA = {
 client = genai.Client(api_key=API_KEY or None)   # API_KEY 留空 → 讀環境變數 GEMINI_API_KEY
 
 
-# ---------------------------------------------------------------- 拼圖
 def make_sheet(paths):
     """把截圖拼成一張圖 (排成 COLUMNS 欄、由上到下)，截圖之間用深灰色隔開。"""
     crops = [cv2.imread(str(p)) for p in paths]
@@ -87,7 +71,6 @@ def make_sheet(paths):
     return out
 
 
-# ---------------------------------------------------------------- Gemini
 def ask_gemini(groups):
     """groups = [(n, [截圖路徑, ...]), ...] → ([每張圖讀出的行], usage, [拼接圖, ...])。"""
     contents, sheets = [PROMPT], []
@@ -139,7 +122,6 @@ def recognize(groups, stats, label):
     return [None if a is None or b is None else a + b]
 
 
-# ---------------------------------------------------------------- 檔案
 def write_lexicon(path, lines):
     """去掉空白、NOWORD 和重複的行 (保留第一次出現的順序)，寫成只有 text 一欄的 csv。"""
     seen, rows = set(), []

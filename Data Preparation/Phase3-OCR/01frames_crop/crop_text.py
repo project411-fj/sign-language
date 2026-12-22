@@ -1,14 +1,3 @@
-"""把每個片段畫面下方固定位置的字幕條裁下來 (放大 SCALE 倍)，存成一支 mp4，給 02EasOCR/01EasOCR.py 逐格 OCR。
-字幕位置固定的 part 用這支 (part 1~12)；字幕位置會變的用 crop_subtitle.py。
-
-輸入：part_videos/<part>/<n>/<start>_<end>.mp4
-輸出：01frames_crop/<part>/<n>/<start>_<end>_frames.mp4   第 k 格 = 以前的 frame_00000k.jpg
-      (01EasOCR.py、04pick_frames.py 都讀得懂這個 mp4，和 crop_subtitle.py 的輸出格式相同)
-以前是一格存一張 jpg (<start>_<end>_frames/frame_*.jpg)；同一個片段的舊 jpg 資料夾在 mp4 做好之後會刪掉
-(REMOVE_OLD_JPG)，不然 01EasOCR.py 會把同一個片段 OCR 兩次。
-
-執行後輸入 part：「16,17,18」、「16-20」或「all」。從 repo 根目錄執行。
-"""
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed

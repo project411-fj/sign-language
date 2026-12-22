@@ -1,18 +1,3 @@
-"""STT 路徑的 01cropV2：依資料夾名稱的範圍裁出手語員，輸出和 OCR 版相同的 keypoint_videos。
-
-    part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/<start>_<end>.mp4
-        → keypoint_videos/<part>/<n>/<start>_<end>_upper_body.mp4   (640×640，frame 數不變)
-
-<TOP>_<BOTTOM>_<LEFT>_<RIGHT> 是 Phase1 01crop_text_13~.py 或 02signer_track.py 建立的資料夾 (例如 0.20_0.73_0.10_0.33)，
-四個數字是要保留的範圍佔畫面高 / 寬的比例：高 20%~73%、寬 10%~33%。
-手語員中途換位置的影片會有好幾個範圍資料夾，每個片段用自己所在資料夾的範圍裁切；
-不同範圍資料夾裡的片段時間重疊時 (通常是舊範圍留下的片段)，這支影片會先跳過並提醒。
-OCR 版 (OCR/01cropV2.py) 是用 YOLO 自動找手語員；STT 版範圍已經知道，所以直接照範圍裁切，不需要模型。
-預設全程用 NVIDIA 顯卡 (GPU = True)：解碼時裁切、顯卡上縮放、NVENC 編碼，只有補黑邊在 CPU 上做。
-輸出和 OCR 版放在同一個 keypoint_videos，後面的 02keypoint_*.py、03keypoint_combine.py 兩條路徑共用。
-
-執行後輸入 part：「13」、「13,14」或「all」(part_videos 底下有範圍資料夾的 part)。
-"""
 import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed

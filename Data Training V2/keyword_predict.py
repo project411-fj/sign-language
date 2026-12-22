@@ -1,20 +1,3 @@
-"""關鍵詞辨識推論：輸入一句手語的 .npy，輸出模型有把握的關鍵詞。
-
-先執行 data_train.ipynb 產生 keyword_model/demo_config.json (門檻、詞彙、模型設定)，之後：
-
-命令列 (在 Data Training V2 資料夾執行)：
-    python keyword_predict.py 某句.npy [另一句.npy ...]
-
-notebook / 其他程式：
-    from keyword_predict import KeywordPredictor
-    predictor = KeywordPredictor()
-    predictor.predict("某句.npy")        # → [("天氣", 0.83), ("陣雨", 0.71)]，沒把握就是 []
-    predictor.predict_with_candidates("某句.npy")
-        # → 有把握的詞 [("天氣", 0.83)]，其他可能 [("氣象", 0.32), ("北部", 0.28), ...]，兩者合計最多 SHOW_WORDS 個
-
-輸入是 Phase5 切出來的 03segments/ 裡的 .npy (292 維，含臉部)；只有手與身體的 156 維 .npy 也可以；
-模型只用手和 pose (臉部特徵在訓練時就遮掉了)，所以兩種都可以。
-"""
 import json
 import math
 import sys
@@ -132,7 +115,6 @@ class KeywordPredictor:
         self.stage1 = load(ens["n_keywords"], stage1) if ens else None
         self.stage1_columns = torch.tensor(ens["columns"], device=self.device) if ens else None
 
-    # ------------------------------------------------------------ 前處理 (跟訓練時的驗證 / 測試相同，不做資料增強)
     def valid_mask(self, arr):
         m = np.ones(arr.shape, dtype=bool)
         m[:, LEFT] = arr[:, [LEFT_FLAG]] > 0.5
@@ -157,7 +139,6 @@ class KeywordPredictor:
         x = np.where(self.valid_mask(raw), (raw - self.mean) / self.std, 0.0).astype(np.float32)
         return x[:self.cfg["max_frames"]]
 
-    # ------------------------------------------------------------ 推論
     @torch.no_grad()
     def scores(self, npy):
         """每個關鍵詞的分數。npy 可以是路徑或陣列。

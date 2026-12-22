@@ -5,7 +5,6 @@ import cv2
 import easyocr
 from tqdm import tqdm
 
-# ========== 設定 ==========
 INPUT_DIR = Path("Data Preparation") / "Phase3-OCR" / "01frames_crop"                    # frames_crop/<part>/<n>/<start>_<end>_frames/*.jpg
 OUTPUT_DIR = Path("Data Preparation") / "Phase3-OCR" / "OCR_output" / "01EasOCR_text"  # 01EasOCR_text/<part>/<n>/<start>_<end>_frames.txt
 STEP = 15            # 粗掃取樣間隔（幀）

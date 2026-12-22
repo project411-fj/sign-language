@@ -1,9 +1,3 @@
-"""讀影片：用 ffmpeg 在 NVIDIA 顯卡上解碼 (NVDEC)、縮放、裁切，只有處理好的小畫面搬回 CPU。
-顯卡不支援這個影片格式 (或沒有 ffmpeg) 時，自動改用 OpenCV 在 CPU 上做，結果一樣只是比較慢。
-
-    scan_frames()   整個畫面縮到最長邊 SCAN_SIZE (找手語員用，跟 02signer_track.py 的 read_frames 相同)
-    crop_frames()   一段區間裁出手語員 → 等比例縮到 640 → 補黑邊成 640×640 (跟 03clipV3.py 的 crop_command 相同)
-"""
 import subprocess
 import threading
 from collections import deque
@@ -12,11 +6,12 @@ from fractions import Fraction
 import cv2
 import numpy as np
 
-# ========== 設定 ==========
 GPU = True             # True：ffmpeg 在顯卡上解碼；False：一律用 OpenCV (CPU)
 FFMPEG = "ffmpeg"      # 不在 PATH 就改成 ffmpeg.exe 完整路徑
 FFPROBE = "ffprobe"
-SCAN_SIZE = 480
+ANALYZE_SIZE = 640     # 找手語員時縮到最長邊這麼大 (YOLO 預設 imgsz 也是 640，結果跟直接給原圖相同)
+# 顯卡輸出的 NV12 轉 BGR 時當成 BT.709 (跟 OpenCV 讀出來的顏色相同)
+COLOR = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 OUTPUT_SIZE = 640
 
 
@@ -24,7 +19,6 @@ class DecodeError(RuntimeError):
     pass
 
 
-# ---------------------------------------------------------------- 影片資訊
 def info(path):
     """{"codec", "width", "height", "fps", "frames"}；讀不到就回傳 None。"""
     cap = cv2.VideoCapture(str(path))
@@ -54,7 +48,6 @@ def info(path):
     return {"codec": codec, "width": width, "height": height, "fps": fps, "frames": frames}
 
 
-# ---------------------------------------------------------------- ffmpeg → numpy
 def ffmpeg_frames(cmd, width, height):
     """執行 ffmpeg (輸出 rawvideo bgr24 到 stdout)，逐格 yield (height, width, 3)。"""
     size = width * height * 3
@@ -103,85 +96,54 @@ def gpu_decode_args(codec):
     return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", f"{codec}_cuvid"]
 
 
-# ---------------------------------------------------------------- 找手語員用：整個畫面縮小
-def scan_size(width, height):
-    scale = min(1.0, SCAN_SIZE / max(width, height))
+def fit_size(width, height, size):
+    scale = min(1.0, size / max(width, height))
     return max(2, round(width * scale / 2) * 2), max(2, round(height * scale / 2) * 2)
 
 
-def scan_frames(path, meta, every=1):
-    """整支影片縮到最長邊 SCAN_SIZE (BGR)；every > 1 時只讀第 0、every、2×every… 格。"""
-    ow, oh = scan_size(meta["width"], meta["height"])
+def sample_frames(path, meta, start, end, every):
+    """第 start~end 格 (兩端都含) 裡第 start、start+every… 格，縮到最長邊 ANALYZE_SIZE (BGR)。"""
+    fps = meta["fps"]
+    ow, oh = fit_size(meta["width"], meta["height"], ANALYZE_SIZE)
 
     def gpu():
-        if not meta["codec"]:
-            return
+        count = (end - start) // every + 1       # 用格數截斷 (用秒數會因為四捨五入少一格)
         select = f"select=not(mod(n\\,{every}))," if every > 1 else ""
-        vf = (f"{select}scale_cuda=w={ow}:h={oh}:interp_algo=bilinear,hwdownload,format=nv12,"
-              "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
-        cmd = [FFMPEG, "-nostdin", "-loglevel", "error", *gpu_decode_args(meta["codec"]), "-i", str(path), "-an",
-               "-vf", vf + ",setpts=N", "-fps_mode", "passthrough", "-enc_time_base", "demux",
-               "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        vf = f"{select}scale_cuda=w={ow}:h={oh}:interp_algo=bilinear,hwdownload,format=nv12,{COLOR}"
+        cmd = [FFMPEG, "-nostdin", "-loglevel", "error", *gpu_decode_args(meta["codec"]),
+               "-ss", f"{start / fps:.6f}", "-i", str(path), "-frames:v", str(count), "-an",
+               "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
         yield from ffmpeg_frames(cmd, ow, oh)
 
     def cpu():
         cap = cv2.VideoCapture(str(path))
         try:
-            i = 0
-            while True:
-                if every > 1 and i % every:
-                    if not cap.grab():
-                        break
-                else:
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    yield cv2.resize(frame, (ow, oh), interpolation=cv2.INTER_AREA)
-                i += 1
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+            for i in range(end - start + 1):
+                if not cap.grab():
+                    break
+                if i % every == 0:
+                    yield cv2.resize(cap.retrieve()[1], (ow, oh), interpolation=cv2.INTER_AREA)
         finally:
             cap.release()
 
     yield from with_fallback(gpu() if meta["codec"] else None, cpu)
 
 
-# ---------------------------------------------------------------- 抽關鍵點用：裁出手語員
-def crop_geometry(width, height, box):
-    """(x1, y1, x2, y2, 縮放後寬, 縮放後高, 左邊補黑, 上面補黑)，跟 03clipV3.py 相同。"""
-    top, bottom, left, right = box
-    x1, y1 = int(width * left) // 2 * 2, int(height * top) // 2 * 2
-    x2, y2 = int(width * right) // 2 * 2, int(height * bottom) // 2 * 2
-    cw, ch = x2 - x1, y2 - y1
-    ratio = OUTPUT_SIZE / max(cw, ch)
-    sw, sh = max(2, round(cw * ratio / 2) * 2), max(2, round(ch * ratio / 2) * 2)
-    return x1, y1, x2, y2, sw, sh, (OUTPUT_SIZE - sw) // 4 * 2, (OUTPUT_SIZE - sh) // 4 * 2
-
-
-def pad(frame, ox, oy):
-    out = np.zeros((OUTPUT_SIZE, OUTPUT_SIZE, 3), np.uint8)
-    out[oy:oy + frame.shape[0], ox:ox + frame.shape[1]] = frame
-    return out
-
-
-def crop(frame, box):
-    height, width = frame.shape[:2]
-    x1, y1, x2, y2, sw, sh, ox, oy = crop_geometry(width, height, box)
-    return pad(cv2.resize(frame[y1:y2, x1:x2], (sw, sh), interpolation=cv2.INTER_CUBIC), ox, oy)
-
-
-def crop_frames(path, meta, start, end, box):
-    """第 start~end 格 (兩端都含) 裁好的 640×640 (BGR)。"""
+def crop_square(path, meta, start, end, roi):
+    """第 start~end 格 (兩端都含)，裁出 roi = (x1, y1, 邊長) 的正方形 (原畫面像素) → 縮成 640×640 (BGR)。"""
     width, height, fps = meta["width"], meta["height"], meta["fps"]
-    x1, y1, x2, y2, sw, sh, ox, oy = crop_geometry(width, height, box)
+    x1, y1, size = roi
 
     def gpu():
-        t0, duration = start / fps, (end - start + 1) / fps
+        # 顯卡裁切 (NV12) 要偶數座標和邊長，最多差 1 像素
+        gx, gy, gs = x1 // 2 * 2, y1 // 2 * 2, min(size // 2 * 2, width - x1 // 2 * 2, height - y1 // 2 * 2)
         cmd = [FFMPEG, "-nostdin", "-loglevel", "error", *gpu_decode_args(meta["codec"]),
-               "-crop", f"{y1}x{height - y2}x{x1}x{width - x2}",
-               "-ss", f"{t0:.6f}", "-i", str(path), "-t", f"{duration:.6f}", "-an",
-               "-vf", f"scale_cuda=w={sw}:h={sh}:interp_algo=bicubic,hwdownload,format=nv12",
+               "-crop", f"{gy}x{height - gy - gs}x{gx}x{width - gx - gs}",
+               "-ss", f"{start / fps:.6f}", "-i", str(path), "-frames:v", str(end - start + 1), "-an",
+               "-vf", f"hwdownload,format=nv12,{COLOR},scale={OUTPUT_SIZE}:{OUTPUT_SIZE}:flags=area",
                "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
-        for frame in ffmpeg_frames(cmd, sw, sh):
-            yield pad(frame, ox, oy)
+        yield from ffmpeg_frames(cmd, OUTPUT_SIZE, OUTPUT_SIZE)
 
     def cpu():
         cap = cv2.VideoCapture(str(path))
@@ -191,7 +153,8 @@ def crop_frames(path, meta, start, end, box):
                 ok, frame = cap.read()
                 if not ok:
                     break
-                yield crop(frame, box)
+                yield cv2.resize(frame[y1:y1 + size, x1:x1 + size], (OUTPUT_SIZE, OUTPUT_SIZE),
+                                 interpolation=cv2.INTER_AREA)
         finally:
             cap.release()
 

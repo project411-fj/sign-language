@@ -4,7 +4,6 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-# ========== 設定 ==========
 BASE = Path("Data Preparation/Phase3-OCR/OCR_output")
 INPUT_DIR = BASE / "05GeminiOCR_merged"
 OUTPUT_DIR = BASE / "06GeminiOCR_merged"

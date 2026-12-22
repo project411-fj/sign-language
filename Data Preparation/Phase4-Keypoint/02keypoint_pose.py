@@ -10,6 +10,8 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from keypoint_workers import people_of, select_signer   # 選人的方法和關鍵點門檻跟 02keypoint.ipynb 共用
+
 from tqdm import tqdm
 
 
@@ -27,13 +29,7 @@ CPU_WORKERS = 8
 USE_HALF = True            
 
 PERSON_CONF = 0.5
-KEYPOINT_CONF = 0.5
 IMAGE_SIZE = 640
-
-POSE_IDS = [0, 5, 6, 7, 8, 9, 10, 11, 12]
-
-TARGET_CENTER = (0.5, 0.5)
-MAX_TRACK_DISTANCE = 0.25
 
 _pose_model = None
 IS_CPU = YOLO_DEVICE.lower() == "cpu"
@@ -55,52 +51,6 @@ def init_worker():
         source=[dummy], device=YOLO_DEVICE, imgsz=IMAGE_SIZE,
         verbose=False, **PRECISION_KWARGS,
     )
-
-
-def parse_result(result, width, height, previous_center):
-    output = np.zeros(28, dtype=np.float32)
-
-    if result.boxes is None or result.keypoints is None:
-        return output, previous_center
-
-    boxes = result.boxes.xyxy.cpu().numpy()
-    keypoints = result.keypoints.data.cpu().numpy()
-
-    if len(boxes) == 0 or len(keypoints) == 0:
-        return output, previous_center
-
-    num_people = min(len(boxes), len(keypoints))
-
-    centers = np.column_stack((
-        (boxes[:num_people, 0] + boxes[:num_people, 2]) / (2 * width),
-        (boxes[:num_people, 1] + boxes[:num_people, 3]) / (2 * height),
-    ))
-
-    reference = np.array(
-        TARGET_CENTER if previous_center is None else previous_center,
-        dtype=np.float32,
-    )
-
-    distances = np.linalg.norm(centers - reference, axis=1)
-    person_idx = int(np.argmin(distances))
-
-    if previous_center is not None and distances[person_idx] > MAX_TRACK_DISTANCE:
-        return output, previous_center
-
-    points = keypoints[person_idx, POSE_IDS].copy()
-
-    if points.shape[1] < 3:
-        raise ValueError("YOLO Pose 未輸出 Keypoint confidence")
-
-    valid = points[:, 2] >= KEYPOINT_CONF
-    points[~valid] = 0.0
-    points[valid, 0] = np.clip(points[valid, 0] / width, 0.0, 1.0)
-    points[valid, 1] = np.clip(points[valid, 1] / height, 0.0, 1.0)
-
-    output[:27] = points.reshape(-1)
-    output[27] = float(np.any(valid))
-
-    return output, tuple(centers[person_idx])
 
 
 def frame_reader(capture, q, stop_event):
@@ -138,8 +88,7 @@ def process_video(input_path, output_path):
     )
     reader.start()
 
-    all_frames = []
-    previous_center = None
+    people = []          # 每格的所有人，讀完整段再選
 
     try:
         while True:
@@ -156,11 +105,7 @@ def process_video(input_path, output_path):
                 **PRECISION_KWARGS,
             )
 
-            for result in results:
-                features, previous_center = parse_result(
-                    result, width, height, previous_center
-                )
-                all_frames.append(features)
+            people += [people_of(result, width, height) for result in results]
     finally:
         stop_event.set()
         # 清空 queue，避免 reader 卡在 put
@@ -172,10 +117,10 @@ def process_video(input_path, output_path):
         reader.join(timeout=5)
         capture.release()
 
-    if not all_frames:
+    if not people:
         raise RuntimeError(f"影片沒有可讀取的 Frame：{input_path}")
 
-    data = np.stack(all_frames).astype(np.float32)
+    data = select_signer(people)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     np.save(output_path, data)
@@ -186,7 +131,7 @@ def process_video(input_path, output_path):
         "video": f"{input_path.parent.name}/{input_path.name}",
         "shape": data.shape,
         "seconds": elapsed,
-        "speed": len(all_frames) / elapsed if elapsed > 0 else 0.0,
+        "speed": len(people) / elapsed if elapsed > 0 else 0.0,
         "pid": os.getpid(),
     }
 

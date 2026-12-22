@@ -11,16 +11,13 @@ from tqdm import tqdm
 
 warnings.filterwarnings("ignore")   # 執行時只顯示進度條
 
-# ================================================================ 路徑設定 (後面會再接 /<part>)
 NPY_DIR = r"Data Preparation\Phase4-Keypoint\Keypoint_output\02combined"
 TXT_DIR = r"Data Preparation\Phase3-OCR\OCR_output\06GeminiOCR_merged"
-CLEAN_TXT_DIR = r"Data Preparation\Phase3-OCR\OCR_output\07GeminiOCR_clean"   # 04clean_labels.py 的輸出
-CLEAN_FROM_PART = 13       # part >= 這個值讀 CLEAN_TXT_DIR，其他讀 TXT_DIR
+CLEAN_TXT_DIR = r"Data Preparation\Phase3-OCR\OCR_output\07GeminiOCR_clean"   # 04clean_labels.py 的輸出；這個 part 有就讀它，沒有才讀 TXT_DIR
 OUT_DIR = r"Data Preparation\Phase5-Pause\output\02pause"
 FPS_CSV = r"Data Preparation\Phase5-Pause\output\01fps"          # 裡面是 fps_<part>.csv
 PLOT_DIR = r"Data Preparation\Phase5-Pause\output\02check_plots"  # 不想畫圖就改成 None
 
-# ================================================================ 參數設定
 TXT_SUFFIX = "_frames"     # 000600_001507.npy -> 000600_001507_frames.txt
 SEARCH_BEFORE = 0.5        # 往字幕邊界之前找幾秒
 SEARCH_AFTER = 2.0         # 往字幕邊界之後找幾秒
@@ -29,7 +26,6 @@ MIN_LEN = 0.3              # 每句至少幾秒
 MERGE_GAP = 0.5            # 兩句間隔小於幾秒就共用一個切點
 FRAME_OFFSET = 0           # .txt 的 frame 編號 + FRAME_OFFSET = .npy 的列索引
 
-# ---------------------------------------------------------------- 特徵位置
 HANDS = slice(0, 126)          # 左手 0:63、右手 63:126，各 21 點 (x, y, z)
 HAND_FLAGS = slice(126, 128)   # 左手、右手是否存在
 POSE = slice(128, 155)         # 9 點 (x, y, conf)：鼻、左右肩、左右肘、左右腕、左右髖
@@ -49,7 +45,6 @@ ORDER_PENALTY = 1e3     # 違反順序 / 最短長度的懲罰
 LINE_RE = re.compile(r"^\s*(\d+)\s*[~～\-–—]\s*(\d+)\s*[:：]?\s*(.*?)\s*$")
 
 
-# ---------------------------------------------------------------- 讀寫 txt
 @dataclass
 class Segment:
     start: int
@@ -91,7 +86,6 @@ def load_fps_table(csv_path):
         }
 
 
-# ---------------------------------------------------------------- 動作能量
 def interp_missing(xy, ok):
     """沒偵測到的 frame 用前後的值線性內插。"""
     idx = np.arange(len(xy))
@@ -154,7 +148,6 @@ def motion_energy(arr, fps):
     return energy / robust_scale(energy)
 
 
-# ---------------------------------------------------------------- 找停頓點
 @dataclass
 class Boundary:
     anchor: int        # OCR 給的 frame
@@ -238,7 +231,6 @@ def find_pauses(energy, bounds, fps):
             bounds[i].frame = min(T - 1, bounds[i - 1].frame + 1)
 
 
-# ---------------------------------------------------------------- 單一檔案
 def align_file(npy_path, txt_path, out_path, fps, plot_path):
     arr = np.nan_to_num(np.load(npy_path).astype(np.float32))
     T = len(arr)
@@ -291,12 +283,13 @@ def save_plot(path, energy, old, new):
     plt.close(fig)
 
 
-# ---------------------------------------------------------------- 主程式
 def main():
     part = input("part: ")
     npy_dir = Path(NPY_DIR) / part
-    use_clean = part.strip().isdigit() and int(part) >= CLEAN_FROM_PART
-    txt_dir = Path(CLEAN_TXT_DIR if use_clean else TXT_DIR) / part
+    txt_dir = Path(CLEAN_TXT_DIR) / part
+    if not txt_dir.is_dir():
+        txt_dir = Path(TXT_DIR) / part
+        tqdm.write(f"注意：part {part} 沒有清理過的字幕 (04clean_labels.py)，改讀還沒清掉名牌、標題的版本")
     tqdm.write(f"字幕來源：{txt_dir}")
     out_dir = Path(OUT_DIR) / part
     plot_dir = Path(PLOT_DIR) / part if PLOT_DIR else None

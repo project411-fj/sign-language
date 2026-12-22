@@ -1,0 +1,23 @@
+# 公開到網路上用：Caddy 自動申請 HTTPS 憑證，把請求轉給只聽 127.0.0.1:8000 的後端。
+# 路由器只轉送 TCP 80 和 443 到這台電腦 (80 是申請憑證和自動轉到 HTTPS 用)；不要轉送 5173 或 8000。
+#
+# 執行 (在 GUI 資料夾)：caddy run --config Caddyfile
+# 把下一行換成你的網域 (例如 DuckDNS 免費網域 xxx.duckdns.org，指向你的固定 IP)
+signprojectfinal.duckdns.org {
+	encode gzip
+
+	request_body {
+		max_size 2GB          # 跟 app.py 的 MAX_UPLOAD_MB 相同
+	}
+
+	reverse_proxy 127.0.0.1:8000
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	log {
+		output file caddy-access.log
+	}
+}

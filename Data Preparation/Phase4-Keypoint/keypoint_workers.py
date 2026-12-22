@@ -1,7 +1,3 @@
-"""02keypoint.ipynb 的子 Process 程式 (逐格抽關鍵點)。
-
-這個檔案由 02keypoint.ipynb 第 2 格的 %%writefile 產生，要修改請改 notebook 那一格再重跑。
-"""
 import os
 
 # 關閉 MediaPipe / TFLite 的 log（必須在 import mediapipe 之前設定）
@@ -21,7 +17,6 @@ FACE_MODEL = MODELS / "mediapipe_models" / "face_landmarker.task"
 POSE_MODEL = MODELS / "Yolo_models" / "yolo26n-pose.pt"
 
 
-# ======================================================================== 共用
 def init_mediapipe():
     """MediaPipe 子 Process：單執行緒解碼，並把 stdout / stderr 導向 devnull，擋掉 C++ 層直接印出的訊息。"""
     cv2.setNumThreads(1)
@@ -74,7 +69,6 @@ def run_landmarker(input_path, output_path, create_landmarker, extract):
     run_landmarkers(input_path, [(output_path, create_landmarker, extract)])
 
 
-# ======================================================================== 手 (每格 128 維)
 #   0:63 左手 21 點 (x, y, z)、63:126 右手、126 / 127 左右手是否偵測到
 HAND_DIM = 128
 NORMALIZE_HAND = True   # 以手腕為原點、除以手腕到中指根部的距離
@@ -120,7 +114,6 @@ def hand_video(input_path, output_path):
     run_landmarkers(input_path, [hand_job(output_path)])
 
 
-# ======================================================================== 臉 (每格 136 維)
 #   0:52    52 個表情分數 (blendshapes，0~1)：眉毛、眼睛、嘴巴形狀
 #   52:132  嘴唇 40 點的 (x, y)：以兩邊嘴角的中點為原點、除以兩眼外眼角的距離
 #   132:135 頭部轉向 (pitch 點頭、yaw 轉頭、roll 歪頭，單位：弧度)
@@ -197,7 +190,6 @@ def hand_face_video(input_path, hand_output, face_output):
     run_landmarkers(input_path, jobs)
 
 
-# ======================================================================== 身體 (每格 28 維)
 #   0:27 九個點 (鼻、左右肩、左右肘、左右腕、左右髖) 的 (x, y, 信心值)，x、y 除以畫面寬高
 #   27   是否偵測到身體
 POSE_DIM = 28
@@ -212,8 +204,9 @@ IMAGE_SIZE = 640
 
 POSE_IDS = [0, 5, 6, 7, 8, 9, 10, 11, 12]
 
-TARGET_CENTER = (0.5, 0.5)     # 第一格選最靠近畫面中央的人
-MAX_TRACK_DISTANCE = 0.25      # 之後的格子只接受離上一格不超過這個距離的人
+# 選人：看完整段影片才決定誰是手語員 (體型大、在畫面中央、大部分時間都在)，再逐格挑位置和他最接近的人。
+# 不能跟著「上一格」走：旁邊的新聞畫面有路人時，跟錯一格就會一直跟下去，回不到手語員身上
+SIGNER_MIN_IOU = 0.35          # 和手語員平常的框重疊 (IoU) 至少這麼多才算是他；沒有的話這一格當成沒偵測到
 
 IS_CPU = YOLO_DEVICE.lower() == "cpu"
 PRECISION_KWARGS = {"quantize": 16} if (USE_HALF and not IS_CPU) else {}
@@ -233,39 +226,60 @@ def init_pose():
     _pose_model.predict(source=[dummy], device=YOLO_DEVICE, imgsz=IMAGE_SIZE, verbose=False, **PRECISION_KWARGS)
 
 
-def pose_frame(result, width, height, previous_center):
-    output = np.zeros(POSE_DIM, dtype=np.float32)
-    if result.boxes is None or result.keypoints is None:
-        return output, previous_center
-
-    boxes = result.boxes.xyxy.cpu().numpy()
-    keypoints = result.keypoints.data.cpu().numpy()
-    if len(boxes) == 0 or len(keypoints) == 0:
-        return output, previous_center
-
-    num_people = min(len(boxes), len(keypoints))
-    centers = np.column_stack((
-        (boxes[:num_people, 0] + boxes[:num_people, 2]) / (2 * width),
-        (boxes[:num_people, 1] + boxes[:num_people, 3]) / (2 * height),
-    ))
-    reference = np.array(TARGET_CENTER if previous_center is None else previous_center, dtype=np.float32)
-    distances = np.linalg.norm(centers - reference, axis=1)
-    person_idx = int(np.argmin(distances))
-    if previous_center is not None and distances[person_idx] > MAX_TRACK_DISTANCE:
-        return output, previous_center
-
-    points = keypoints[person_idx, POSE_IDS].copy()
-    if points.shape[1] < 3:
+def people_of(result, width, height):
+    """這一格的所有人 → (框 [人數, 4]，九個點 [人數, 9, 3])，座標除以畫面寬高；信心值不夠的點設成 0。"""
+    if result.boxes is None or result.keypoints is None or len(result.boxes) == 0 or len(result.keypoints) == 0:
+        return np.zeros((0, 4), np.float32), np.zeros((0, len(POSE_IDS), 3), np.float32)
+    boxes = result.boxes.xyxy.cpu().numpy() / [width, height, width, height]
+    points = result.keypoints.data.cpu().numpy()
+    if points.shape[2] < 3:
         raise ValueError("YOLO Pose 未輸出 Keypoint confidence")
+    points = points[:, POSE_IDS].copy()
+    points[points[:, :, 2] < KEYPOINT_CONF] = 0.0
+    points[:, :, :2] = np.clip(points[:, :, :2] / [width, height], 0.0, 1.0)
+    return boxes, points
 
-    valid = points[:, 2] >= KEYPOINT_CONF
-    points[~valid] = 0.0
-    points[valid, 0] = np.clip(points[valid, 0] / width, 0.0, 1.0)
-    points[valid, 1] = np.clip(points[valid, 1] / height, 0.0, 1.0)
 
-    output[:27] = points.reshape(-1)
-    output[27] = float(np.any(valid))
-    return output, tuple(centers[person_idx])
+def box_iou(boxes, box):
+    """每個框和 box 的 IoU"""
+    w = np.clip(np.minimum(boxes[:, 2], box[2]) - np.maximum(boxes[:, 0], box[0]), 0, None)
+    h = np.clip(np.minimum(boxes[:, 3], box[3]) - np.maximum(boxes[:, 1], box[1]), 0, None)
+    area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    return w * h / (area + (box[2] - box[0]) * (box[3] - box[1]) - w * h + 1e-9)
+
+
+def signer_box(frames):
+    """整段影片裡手語員平常的框；沒有人 → None。frames = [people_of 的結果, ...]
+    每格先挑「又大又在中央」的人，取中位數 (路人只出現一部分時間，影響不到)；再只用和它重疊的人重算一次。"""
+    picks = []
+    for boxes, _ in frames:
+        if len(boxes):
+            area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+            off = np.abs((boxes[:, 0] + boxes[:, 2]) / 2 - 0.5)      # 中心離畫面中央多遠 (左右)，0 ~ 0.5
+            picks.append(boxes[int(np.argmax(area * (1 - 2 * np.clip(off, 0, 0.49))))])
+    if not picks:
+        return None
+    picks = np.array(picks)
+    box = np.median(picks, 0)
+    near = picks[box_iou(picks, box) >= SIGNER_MIN_IOU]
+    return np.median(near, 0) if len(near) else box
+
+
+def select_signer(frames):
+    """每格挑出手語員 → (格數, 28)；這一格沒有他就是 0。"""
+    out = np.zeros((len(frames), POSE_DIM), dtype=np.float32)
+    target = signer_box(frames)
+    if target is None:
+        return out
+    for i, (boxes, points) in enumerate(frames):
+        if len(boxes) == 0:
+            continue
+        overlap = box_iou(boxes, target)
+        k = int(np.argmax(overlap))
+        if overlap[k] >= SIGNER_MIN_IOU:
+            out[i, :27] = points[k].reshape(-1)
+            out[i, 27] = float(np.any(points[k][:, 2] > 0))
+    return out
 
 
 def frame_reader(capture, q, stop_event):
@@ -298,8 +312,7 @@ def pose_video(input_path, output_path):
     reader = threading.Thread(target=frame_reader, args=(capture, q, stop_event), daemon=True)
     reader.start()
 
-    all_frames = []
-    previous_center = None
+    people = []          # 每格的所有人，讀完整段再選
     try:
         while True:
             batch = q.get()
@@ -307,9 +320,7 @@ def pose_video(input_path, output_path):
                 break
             results = _pose_model.predict(source=batch, device=YOLO_DEVICE, imgsz=IMAGE_SIZE,
                                           conf=PERSON_CONF, verbose=False, **PRECISION_KWARGS)
-            for result in results:
-                features, previous_center = pose_frame(result, width, height, previous_center)
-                all_frames.append(features)
+            people += [people_of(result, width, height) for result in results]
     finally:
         stop_event.set()
         # 清空 queue，避免 reader 卡在 put
@@ -321,7 +332,7 @@ def pose_video(input_path, output_path):
         reader.join(timeout=5)
         capture.release()
 
-    if not all_frames:
+    if not people:
         raise RuntimeError(f"影片沒有可讀取的 Frame：{input_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    np.save(output_path, np.stack(all_frames).astype(np.float32))
+    np.save(output_path, select_signer(people))

@@ -21,7 +21,6 @@ MODEL_PATH = Path("Data Preparation") / ("models") / ("mediapipe_models") / "fac
 MAX_WORKERS = 8
 SKIP_EXISTING = True   # 已經有輸出的影片就跳過 (中斷後可以接著跑)
 
-# ---------------------------------------------------------------- 輸出格式 (每格 136 維)
 #   0:52    52 個表情分數 (blendshapes，0~1)：眉毛、眼睛、嘴巴形狀
 #   52:132  嘴唇 40 點的 (x, y)：以兩邊嘴角的中點為原點、除以兩眼外眼角的距離
 #   132:135 頭部轉向 (pitch 點頭、yaw 轉頭、roll 歪頭，單位：弧度)

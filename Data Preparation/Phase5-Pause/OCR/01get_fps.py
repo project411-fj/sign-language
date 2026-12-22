@@ -7,7 +7,6 @@ from pathlib import Path
 
 import cv2
 
-# ================================================================ 路徑設定
 VIDEO_DIR = r"Data Preparation\videos\keypoint_videos"                     # 放裁切後影片的目錄
 FPS_CSV = r"Data Preparation\Phase5-Pause\output\01fps"             # 要寫入的 .csv (跟 find_sign_pauses.py 的 FPS_CSV 一樣)
 

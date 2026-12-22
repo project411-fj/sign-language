@@ -6,7 +6,6 @@ from pathlib import Path
 from google import genai
 from google.genai import types
 
-# ========== 設定 ==========
 BASE = Path("Data Preparation/Phase3-OCR/OCR_output")
 FRAME_DIR = BASE / "03EasOCR_frame"
 MERGED_DIR = BASE / "02EasOCR_merged"
@@ -84,7 +83,6 @@ def run_part(num):
     frame_root = FRAME_DIR / num
     out_root = OUTPUT_DIR / num
 
-    # ===== 1. 讀 02 的區間和 04 目前的文字，找出要送 Gemini 的圖片 =====
     files = {}       # 輸出檔 -> (區間列表, 文字列表)
     todo = []        # (輸出檔, 第幾個區間, 圖片路徑)
     no_image = []    # 是 NONE 但 03 裡沒有對應圖片的區間（改寫成 UNFOUND）
@@ -117,7 +115,6 @@ def run_part(num):
     if not merged_files:
         print(f"  {MERGED_DIR / num} 裡沒有檔案 (跳過)")
 
-    # ===== 2. 送 Gemini，每批完成就把有更新的檔案寫回 =====
     total_in = total_out = 0
     failed = []
     for start in range(0, len(todo), BATCH_SIZE):

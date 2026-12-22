@@ -6,3 +6,4 @@ __pycache__/
 Backend/models/**/*.pt
 Backend/history.json
 Backend/videos/
+caddy-access.log

@@ -1,9 +1,3 @@
-"""語音轉文字：用 Whisper large-v3 轉出 part_videos 每個片段的主播語音 (轉成繁體)。
-
-執行後輸入 part：「3」、「1,2,5」或「all」(part_videos 底下所有 part)
-輸入可以是 part_videos/<part>/<n>/<start>_<end>.mp4，或 STT 路徑的 part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/<start>_<end>.mp4。
-輸出 context/<part>/<n>/<start>_<end>.csv (欄位 start, end, text)；已經轉過的片段會跳過。
-"""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue

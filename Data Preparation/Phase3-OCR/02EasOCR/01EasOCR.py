@@ -11,7 +11,6 @@ from easyocr import recognition
 from easyocr.utils import reformat_input_batched
 from tqdm import tqdm
 
-# ========== 設定 ==========
 INPUT_DIR = Path("Data Preparation") / "Phase3-OCR" / "01frames_crop"                    # frames_crop/<part>/<n>/<start>_<end>_frames/*.jpg
                                                                                         # 或 <start>_<end>_frames.mp4 (crop_subtitle.py 的輸出，第 k 格 = frame_00000k.jpg)
 OUTPUT_DIR = Path("Data Preparation") / "Phase3-OCR" / "OCR_output" / "01EasOCR_text"  # 01EasOCR_text/<part>/<n>/<start>_<end>_frames.txt

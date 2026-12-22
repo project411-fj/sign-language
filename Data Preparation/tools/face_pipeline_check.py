@@ -1,10 +1,3 @@
-"""列出每個 part 在關鍵點與切句流程各步驟的狀態，找出哪一步還沒跑完。
-
-    01hand           02keypoint_hand.py 的輸出
-    01face           02keypoint_face.py 的輸出
-    02combined       03keypoint_combine.py 的輸出 (應該是 292 維：手 + 身體 + 臉)
-    03segments       03split_npy.py 切出來的分段 (應該是 292 維)
-"""
 from pathlib import Path
 
 import numpy as np
@@ -12,14 +5,14 @@ import numpy as np
 # face_pipeline_check.py 在 Data Preparation\tools\，往上一層就是 Data Preparation
 ROOT = Path(__file__).resolve().parents[1]
 KEY = ROOT / "Phase4-Keypoint" / "Keypoint_output"
-OUT = ROOT / "Phase5-Pause" / "output"
+TRAIN_DATA = ROOT.parent / "Data"                  # 訓練資料 (03segments、03labels)
 FEAT_DIM = 292
 
 STEPS = [
     ("01hand", KEY / "01hand", "*/*.npy"),
     ("01face", KEY / "01face", "*/*.npy"),
     ("02combined", KEY / "02combined", "*/*.npy"),
-    ("03segments", OUT / "03segments", "*/*.npy"),
+    ("03segments", TRAIN_DATA / "03segments", "*/*.npy"),
 ]
 
 
@@ -36,7 +29,7 @@ for part in parts:
     counts = [len(list((d / part).glob(pattern))) if (d / part).exists() else 0 for _, d, pattern in STEPS]
     hand, face, combined, seg = counts
     combined_dim = first_dim(KEY / "02combined" / part)
-    seg_dim = first_dim(OUT / "03segments" / part)
+    seg_dim = first_dim(TRAIN_DATA / "03segments" / part)
     if face < hand:
         todo = f"02keypoint_face.py (PART = \"{part}\")"
     elif combined < hand or combined_dim != FEAT_DIM:

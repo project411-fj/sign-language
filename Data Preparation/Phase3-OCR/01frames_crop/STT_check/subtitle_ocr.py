@@ -1,31 +1,3 @@
-"""
-從新聞片段讀出「字幕」(不要標題)，給 Phase2 的 STT 結果當修正參考。
-
-畫面下方的文字有三種，只留下字幕：
-    字幕      跟著主播說話一句一句換，字比較小，可能一行或兩行          → 留下
-    標題      這則新聞的大標，字比較大、比較粗，整則新聞 (幾十秒) 都不變   → 丟掉 (另外存一份 _title.csv 當參考)
-    地點標籤  例如新聞畫面左下角的「台東」，只有兩三個字                → 丟掉
-
-判斷標題的方式 (符合任一個就是標題)：
-    1. 同一個畫面裡有兩種字的大小，比較大的那行 (大 TITLE_RATIO 倍以上) 是標題
-    2. 字的高度 >= TITLE_MIN_H (佔畫面高度的比例)
-    3. 同樣的文字在同一個位置連續出現 >= TITLE_MIN_SEC 秒 (字幕幾秒就換，標題整則新聞都不變)
-
-輸入：Data Preparation/videos/part_videos/<part>/<n>/<start>_<end>.mp4 (03clipV3.py 的全幅片段；
-      03clipV2_13~.py 的 <n>/<範圍>/<start>_<end>.mp4 也讀得到)
-輸出：STT_check/output/<part>/<n>/<start>_<end>.csv         字幕 (欄位 start, end, text，單位秒，跟 context_breeze 相同)
-      STT_check/output/<part>/<n>/<start>_<end>_title.csv   標題 (同樣格式，參考用)
-
-      STT_check/output/pick_frames/<part>/<n>/<start>_<end>_sXX.jpg  每句字幕截一張字幕區塊的圖 (XX = 字幕 csv 的第幾句，從 00 開始)
-
-字幕的合併和過濾跟 02EasOCR 的 02merge_frames.py + 03smooth_merged.py 一樣，所以同一句字幕只會截一張圖：
-    1. 合併 (02merge)：依時間順序，跟前一格或這一句目前最常見的版本相似度 >= SAME_TEXT 就算同一句
-    2. 過濾 (03smooth)：出現不到 MIN_SEG_SEC 秒的丟掉 (OCR 雜訊)；相鄰兩句相似度 >= SAME_TEXT 再接成一句
-       (中間被短暫的雜訊隔開的同一句字幕)，文字取出現比較久的版本
-截圖取這一句裡「文字 = 最後採用的版本」那幾格的中間那一格，範圍是字幕那幾行的框 (不含標題)。
-
-執行後輸入 part：「13」、「13,14」或「all」。已經有輸出 (字幕 csv 和截圖) 的片段會跳過。
-"""
 import csv
 import re
 import subprocess
@@ -40,7 +12,6 @@ import easyocr
 import numpy as np
 from tqdm import tqdm
 
-# ========== 設定 ==========
 INPUT_ROOT = Path("Data Preparation/videos/part_videos")
 OUTPUT_ROOT = Path(__file__).resolve().parent / "output"
 PICK_ROOT = OUTPUT_ROOT / "pick_frames"     # 字幕截圖：pick_frames/<part>/<n>/<start>_<end>_sXX.jpg
@@ -74,7 +45,6 @@ BOX_RE = re.compile(r"\d+(\.\d+)?(_\d+(\.\d+)?){3}")
 CJK = re.compile(r"[一-鿿]")
 
 
-# ---------------------------------------------------------------- 讀影片 (只讀字幕條那一塊，每 SAMPLE_SEC 秒一格)
 def video_info(path):
     out = subprocess.run(
         [FFPROBE, "-v", "error", "-select_streams", "v:0",
@@ -131,7 +101,6 @@ def read_band(video):
             raise RuntimeError(f"ffmpeg 讀取 {video} 失敗：\n" + "\n".join(errors))
 
 
-# ---------------------------------------------------------------- 一格裡的文字行
 def lines_of(result, meta):
     """EasyOCR 的結果 → [{"y": 中心高度, "h": 字高, "x": 左邊, "text": 文字}, ...] (高度都是佔整個畫面的比例)。
     同一行的好幾個框 (中心高度差不到半個字高) 由左到右接起來。"""
@@ -243,7 +212,6 @@ def write_csv(path, segs):
     temp.replace(path)
 
 
-# ---------------------------------------------------------------- 主程式
 def clip_number(video):
     parent = video.parent
     return parent.parent.name if BOX_RE.fullmatch(parent.name) else parent.name

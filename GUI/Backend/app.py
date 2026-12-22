@@ -1,34 +1,9 @@
-"""手語翻譯後端：接收新聞影片 → 只留目標節目的片段 → 找手語員並裁切 → 抽關鍵點 → 依動作停頓切句 → 每句模型推論。
-
-流程跟訓練資料相同 (見各模組開頭的說明)：
-    style.py      Phase1 02style.py：看字幕條樣式，判斷哪些格是目標節目 (其餘忽略)
-    signer.py     Phase1 02signer_track.py：找手語員的時段和位置 (只留跟目標節目重疊的部分)
-    video.py      Phase1 03clipV3.py：用顯卡解碼，裁出手語員成 640×640
-    keypoints.py  Phase4：每段手語員片段抽關鍵點 (每格 292 維)
-    segment.py    Phase5：依手語員動作停頓切成一句一句 (訓練時另外用語音句子當錨點，這裡沒有)
-    model.py      Data Training V2/keyword_predict.py：每句輸出關鍵詞
-    compose.py    Gemini：依每句的關鍵詞造出完整句子
-
-執行 (在任何資料夾都可以)：
-    python GUI/Backend/app.py
-API：
-    GET  /api/health          確認伺服器是否啟動
-    POST /api/translate       表單欄位 file = 影片檔 → {"job_id"}；影片在背景處理
-    GET  /api/history         最近 HISTORY_MAX 次的翻譯結果 (所有裝置共用)：
-        [{"id", "name" (影片檔名), "time" (完成時間，毫秒), "video" (有沒有保存影片), "result"}, ...]，新的在前面
-    DELETE /api/history       清除所有紀錄 (連同影片)
-    GET  /api/videos/<id>     紀錄裡的影片 (支援 Range，瀏覽器可以拖動進度條)
-    GET  /api/jobs/<job_id>   處理進度：
-        {"status": "queued" | "running" | "done" | "error",
-         "steps": [{"name", "progress" (0~1)}, ...], "step": 目前在第幾步 (-1 = 還沒開始),
-         "result": 完成時的結果, "error": 失敗時的訊息}
-    result = {"text", "sentences": [{"start", "end", "words", "candidates", "options"}],
-              "compose_error", "clips", "frames", "fps", "seconds"}
-        start / end 是在原影片裡的秒數；words / candidates 是 [[詞, 分數], ...]
-        options 是 Gemini 依 words (一定用到) 和 candidates (可用可不用) 造的 3 種句子
-        (沒有詞或 Gemini 失敗時是 null)；compose_error 是 Gemini 失敗的原因
-"""
+import base64
+import binascii
 import json
+import os
+import re
+import secrets
 import shutil
 import threading
 import time
@@ -39,30 +14,45 @@ from pathlib import Path
 import numpy as np
 
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 import compose
 import keypoints
 import model as sign_model
 import segment
-import signer
+import locate
 import style
 import video
 
-# ========== 設定 ==========
-HOST = "127.0.0.1"
+HOST = "127.0.0.1"         # 只讓本機 (Caddy) 連；公開到網路上一律經過 Caddy 的 HTTPS
 PORT = 8000
+FRONTEND_DIST = Path(__file__).resolve().parents[1] / "Frontend" / "dist"   # npm run build 的輸出
+AUTH_USER = os.environ.get("GUI_USER", "admin")
+AUTH_PASSWORD = os.environ.get("GUI_PASSWORD", "")
+MIN_PASSWORD_LEN = 12
+AUTH_FAIL_LIMIT = 10       # 同一個 IP 連續輸錯幾次就擋
+AUTH_LOCK_SEC = 900        # 擋多久 (秒)
+MAX_UPLOAD_MB = 2048       # 上傳影片大小上限
+MAX_PENDING_JOBS = 3       # 排隊 + 處理中的影片最多幾支 (避免被塞爆)
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"   # 上傳的影片暫存在這裡，處理完就刪除
 JOB_KEEP_SEC = 600                                          # 完成的工作保留多久 (秒) 讓前端讀結果
 HISTORY_FILE = Path(__file__).resolve().parent / "history.json"   # 最近幾次的結果，重新啟動後還在
 VIDEO_DIR = Path(__file__).resolve().parent / "videos"           # 紀錄裡的影片，其他裝置也能播放；掉出紀錄就刪除
-HISTORY_MAX = 5
-STEPS = ["判斷節目片段", "找手語員", "抽取關鍵點", "切句與辨識", "OUTPUT"]
+HISTORY_MAX = 10
+MODES = {     # 模式 → 這個模式有哪些步驟 (前端顯示的進度條)
+    "raw": ["判斷節目片段", "找手語員", "抽取關鍵點", "切句與辨識", "OUTPUT"],
+    "clip": ["抽取關鍵點", "切句與辨識", "OUTPUT"],
+}
 CONTINUOUS_GAP_SEC = 0.05  # 前一句結束到下一句開始的空隙在這個秒數以內，就算緊接著 (造句時要前後連貫)
 CLIP_WORKERS = 3            # 有好幾段手語員片段時，最多同時處理幾段 (每段另外有手、臉、身體 3 個執行緒)
+MODEL_FPS = 30              # 訓練資料統一成約 30 fps：59.94 fps 的影片每句每 2 格取 1 格再辨識
 
-app = FastAPI(title="手語翻譯")
+if len(AUTH_PASSWORD) < MIN_PASSWORD_LEN:
+    raise SystemExit(f"請先設定環境變數 GUI_PASSWORD (至少 {MIN_PASSWORD_LEN} 個字元) 當作登入密碼，再啟動伺服器")
+
+app = FastAPI(title="手語翻譯", docs_url=None, redoc_url=None, openapi_url=None)   # 不公開 API 文件
 predictor = sign_model.load_model()
 
 
@@ -70,10 +60,10 @@ def warmup():
     """先跑一次每個模型，第一支影片就不用等 CUDA / MediaPipe 初始化。"""
     started = time.time()
     style.warmup()
-    signer.people_in(keypoints.pose_model, [np.zeros((270, 480, 3), np.uint8)], keypoints.YOLO_DEVICE)
     keypoints.warmup()
     sign_model.predict(predictor, np.zeros((8, 292), np.float32))
     print(f"模型暖機完成 ({time.time() - started:.1f} 秒)")
+    print(f"造句與摘要使用：{compose.provider_name()}")
 
 
 warmup()
@@ -109,9 +99,8 @@ class JobError(Exception):
     """要直接顯示給使用者看的錯誤。"""
 
 
-# ---------------------------------------------------------------- 處理流程
 def extract_clips(video_path, meta, intervals, progress=None):
-    """每段手語員區間裁切並抽關鍵點 → [(起始格, 序列 (格數, 292)), ...]，依時間排序。
+    """每段手語員區間裁切並抽關鍵點 → [(起始格, roi, 序列 (格數, 292)), ...]，依時間排序。
     好幾段時同時處理 CLIP_WORKERS 段。progress(0~1) 回報處理了多少手語員的格。"""
     total = max(1, sum(e - s + 1 for s, e, _ in intervals))
     done = [0]
@@ -125,69 +114,99 @@ def extract_clips(video_path, meta, intervals, progress=None):
             progress(min(1.0, n / total))
 
     def one(interval):
-        start, end, box = interval
-        frames = video.crop_frames(video_path, meta, start, end, box)
-        return start, keypoints.extract_clip(frames, meta["fps"], on_frame)
+        start, end, roi = interval
+        frames = video.crop_square(video_path, meta, start, end, roi)
+        return start, roi, keypoints.extract_clip(frames, meta["fps"], on_frame)
 
     with ThreadPoolExecutor(min(CLIP_WORKERS, len(intervals))) as pool:
         clips = list(pool.map(one, intervals))
-    return [(s, seq) for s, seq in clips if seq is not None]
+    return [(s, roi, seq) for s, roi, seq in clips if seq is not None]
+
+
+def frame_step(fps):
+    """每幾格取 1 格，讓送進模型的句子接近 MODEL_FPS (跟 Data Preparation 的 03split_npy.py 相同)：59.94 → 2，29.97 / 30 → 1。"""
+    return max(1, round(fps / MODEL_FPS))
 
 
 def pairs(words):
     return [[w, round(p, 3)] for w, p in words]
 
 
-def process(video_path, step):
+def find_intervals(video_path, meta, step):
+    """RAW 模式的第 1、2 步：判斷節目片段 → 每段找手語員 → [(起始格, 結束格, roi), ...]。"""
+    segments = style.to_intervals(style.scan(video_path, meta, lambda p: step(0, p)))
+    if not segments:
+        raise JobError("影片裡沒有目標節目的片段 (字幕條樣式不符)")
+    step(0, 1.0)
+
+    intervals = locate.find_signers(video_path, meta, segments, lambda p: step(1, p))
+    if not intervals:
+        raise JobError("目標節目的片段裡找不到手語員 (畫面左側或右側有人的比例都不到 90%)")
+    step(1, 1.0)
+    return intervals
+
+
+def whole_video(meta):
+    """片段模式：整支影片當成一段手語員片段，裁切範圍是畫面中間的正方形 (已經是正方形就是整個畫面)。"""
+    width, height = meta["width"], meta["height"]
+    size = min(width, height)
+    return [(0, max(0, meta["frames"] - 1), ((width - size) // 2, (height - size) // 2, size))]
+
+
+def process(video_path, mode, step):
     """step(第幾步, 0~1) 回報進度。回傳 result。"""
     started = time.time()
     meta = video.info(video_path)
     if meta is None:
         raise JobError("無法讀取影片，請確認檔案格式")
+    if meta["frames"] <= 0:
+        raise JobError("影片裡沒有畫面")
     fps = meta["fps"]
-    target = style.scan(video_path, meta, lambda p: step(0, p))
-    if not target.any():
-        raise JobError("影片裡沒有目標節目的片段 (字幕條樣式不符)")
-    step(0, 1.0)
+    stride = frame_step(fps)
+    if mode == "raw":
+        intervals = find_intervals(video_path, meta, step)
+        first = 2                       # 抽取關鍵點是第幾步
+    else:
+        intervals = whole_video(meta)
+        first = 0
 
-    intervals = signer.find_signer(keypoints.pose_model, video_path, meta, keypoints.YOLO_DEVICE,
-                                   lambda p: step(1, p))
-    if not intervals:
-        raise JobError("影片裡找不到固定位置的手語員")
-    intervals = style.keep_target(intervals, target, fps, signer.MIN_LEN_SEC)
-    if not intervals:
-        raise JobError("手語員出現的時段都不是目標節目的片段")
-    step(1, 1.0)
+    clips = extract_clips(video_path, meta, intervals, lambda p: step(first, p))
+    if not clips:
+        raise JobError("影片裡找不到手語員的關鍵點")
+    step(first, 1.0)
 
-    clips = extract_clips(video_path, meta, intervals, lambda p: step(2, p))
-    step(2, 1.0)
-
-    pieces = [(cs, seq, s, e) for cs, seq in clips for s, e in segment.split_sentences(seq, fps)]
+    # 跟訓練資料一樣：在原始 fps 上找停頓、切句，切完每句再取樣成約 MODEL_FPS 才送進模型
+    pieces = [(cs, roi, seq, s, e) for cs, roi, seq in clips for s, e in segment.split_sentences(seq, fps)]
     sentences = []
-    for n, (clip_start, sequence, s, e) in enumerate(pieces, 1):
-        words, candidates = sign_model.predict(predictor, sequence[s:e + 1])
+    for n, (clip_start, roi, sequence, s, e) in enumerate(pieces, 1):
+        words, candidates = sign_model.predict(predictor, sequence[s:e + 1:stride])
         sentences.append({
             "start": round((clip_start + s) / fps, 2),
             "end": round((clip_start + e + 1) / fps, 2),
             "words": pairs(words),
             "candidates": pairs(candidates),
+            "roi": [int(v) for v in roi],
         })
-        step(3, n / len(pieces))
-    step(3, 1.0)
+        step(first + 1, n / len(pieces))
+    step(first + 1, 1.0)
 
     return {
+        "mode": mode,
         "text": " / ".join(" ".join(w for w, _ in s["words"]) for s in sentences if s["words"]),
         "sentences": sentences,
         "clips": len(clips),
-        "frames": sum(len(seq) for _, seq in clips),
+        "frames": sum(len(seq) for _, _, seq in clips),
+        "width": meta["width"],
+        "height": meta["height"],
         "fps": round(fps, 2),
         "seconds": round(time.time() - started, 2),
     }
 
 
 def add_sentences(result, step):
-    """第 5 步：每句的詞送給 Gemini 造句，寫進 result 的 sentences[*]["options"]。失敗不影響其他結果。"""
-    step(4, 0.0)
+    """最後一步：每句的詞送給 Claude (沒有金鑰時改用 Gemini) 造句，寫進 result 的 sentences[*]["options"]。失敗不影響其他結果。"""
+    last = len(MODES[result["mode"]]) - 1
+    step(last, 0.0)
     sentences = result["sentences"]
     result["compose_error"] = None
     try:
@@ -197,14 +216,39 @@ def add_sentences(result, step):
         composed = compose.compose(words, continues)
     except Exception as exc:
         composed = [None] * len(sentences)
-        result["compose_error"] = f"Gemini 造句失敗：{type(exc).__name__}: {exc}"
+        result["compose_error"] = f"{compose.provider_name()} 造句失敗：{type(exc).__name__}: {exc}"
         print(result["compose_error"])
     for s, options in zip(sentences, composed):
         s["options"] = options
-    step(4, 1.0)
+    step(last, 0.6)
+    add_summary(result)
+    step(last, 1.0)
 
 
-def run_job(job_id, video_path, name):
+def paragraphs_of(sentences):
+    """造好的句子依段落 (時間上緊接著的句子) 分組 → [[句子, ...], ...]，句子補上句號。"""
+    paragraphs, prev_end = [], None
+    for s in sentences:
+        text = (s.get("options") or [None])[0]
+        if text:
+            if not paragraphs or prev_end is None or s["start"] - prev_end > CONTINUOUS_GAP_SEC:
+                paragraphs.append([])
+            paragraphs[-1].append(text if text[-1] in "。！？!?" else text + "。")
+        prev_end = s["end"]
+    return paragraphs
+
+
+def add_summary(result):
+    """Claude (或 Gemini) 依造好的句子寫重點摘要，寫進 result["summary"] ({"title", "points"} 或 None)。失敗不影響其他結果。"""
+    result["summary"], result["summary_error"] = None, None
+    try:
+        result["summary"] = compose.summarize(paragraphs_of(result["sentences"]))
+    except Exception as exc:
+        result["summary_error"] = f"摘要失敗：{type(exc).__name__}: {exc}"
+        print(result["summary_error"])
+
+
+def run_job(job_id, video_path, name, mode):
     job = jobs[job_id]
 
     def step(index, progress):
@@ -214,7 +258,7 @@ def run_job(job_id, video_path, name):
     try:
         with lock:
             job["status"] = "running"
-            result = process(video_path, step)
+            result = process(video_path, mode, step)
         add_sentences(result, step)      # 不用顯卡，下一支影片可以先開始
         add_history(job_id, name, result, video_path)
         job["result"] = result
@@ -237,25 +281,93 @@ def drop_old_jobs():
             del jobs[job_id]
 
 
-# ---------------------------------------------------------------- API
+auth_fails = {}            # IP → (連續失敗次數, 最後一次失敗的時間)
+auth_lock = threading.Lock()
+
+
+def client_ip(request):
+    """經過 Caddy 時，真正的來源 IP 在 X-Forwarded-For 最右邊 (Caddy 加上的)；直接連線就是連線的 IP。"""
+    ip = request.client.host if request.client else ""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded and ip in ("127.0.0.1", "::1"):
+        ip = forwarded.split(",")[-1].strip()
+    return ip
+
+
+def check_password(header):
+    if not header or not header.lower().startswith("basic "):
+        return False
+    try:
+        user, _, password = base64.b64decode(header[6:].strip()).decode("utf-8").partition(":")
+    except (binascii.Error, UnicodeDecodeError):
+        return False
+    user_ok = secrets.compare_digest(user.encode(), AUTH_USER.encode())
+    password_ok = secrets.compare_digest(password.encode(), AUTH_PASSWORD.encode())
+    return user_ok and password_ok
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    ip = client_ip(request)
+    now = time.time()
+    with auth_lock:
+        fails, last = auth_fails.get(ip, (0, 0.0))
+        if now - last > AUTH_LOCK_SEC:
+            fails = 0
+        if fails >= AUTH_FAIL_LIMIT:
+            return JSONResponse({"detail": "密碼錯誤太多次，請稍後再試"}, status_code=429)
+    header = request.headers.get("authorization")
+    if not check_password(header):
+        if header:
+            with auth_lock:
+                auth_fails[ip] = (fails + 1, now)
+            print(f"登入失敗：{ip} (第 {fails + 1} 次)")
+        return JSONResponse({"detail": "需要登入"}, status_code=401,
+                            headers={"WWW-Authenticate": 'Basic realm="sign-language", charset="UTF-8"'})
+    with auth_lock:
+        auth_fails.pop(ip, None)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
 
 
 @app.post("/api/translate")
-def translate(file: UploadFile = File(...)):
+def translate(file: UploadFile = File(...), mode: str = Form("raw")):
+    if mode not in MODES:
+        raise HTTPException(400, f"不認得的模式：{mode[:20]}")
     drop_old_jobs()
+    with jobs_lock:
+        pending = sum(1 for job in jobs.values() if job["status"] in ("queued", "running"))
+    if pending >= MAX_PENDING_JOBS:
+        raise HTTPException(429, f"目前已經有 {pending} 支影片在排隊，請稍後再上傳")
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex
-    video_path = UPLOAD_DIR / f"{job_id}{Path(file.filename or '').suffix}"
+    suffix = Path(file.filename or "").suffix.lower()
+    suffix = suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ".mp4"   # 副檔名只留英數字
+    video_path = UPLOAD_DIR / f"{job_id}{suffix}"
+    limit, size = MAX_UPLOAD_MB * 1024 * 1024, 0
     with open(video_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+        while chunk := file.file.read(1 << 20):
+            size += len(chunk)
+            if size > limit:
+                break
+            f.write(chunk)
+    if size > limit:
+        video_path.unlink(missing_ok=True)
+        raise HTTPException(413, f"影片超過 {MAX_UPLOAD_MB} MB")
+    name = Path((file.filename or "影片").replace("\\", "/")).name[:200] or "影片"
 
     with jobs_lock:
         jobs[job_id] = {"status": "queued", "step": -1, "result": None, "error": None,
-                        "steps": [{"name": name, "progress": 0.0} for name in STEPS]}
-    threading.Thread(target=run_job, args=(job_id, video_path, file.filename or "影片"), daemon=True).start()
+                        "steps": [{"name": step, "progress": 0.0} for step in MODES[mode]]}
+    threading.Thread(target=run_job, args=(job_id, video_path, name, mode), daemon=True).start()
     return {"job_id": job_id}
 
 
@@ -275,6 +387,27 @@ def clear_history():
     return {"status": "ok"}
 
 
+summary_lock = threading.Lock()   # 同一時間只幫一筆紀錄產生摘要
+
+
+@app.post("/api/history/{item_id}/summary")
+def make_summary(item_id: str):
+    with history_lock:
+        item = next((h for h in load_history() if h["id"] == item_id), None)
+    if item is None:
+        raise HTTPException(404, "找不到這筆紀錄 (可能已經被清除)")
+    result = item["result"]
+    with summary_lock:
+        add_summary(result)                     # 呼叫 Claude / Gemini 時不鎖住紀錄
+    with history_lock:                          # 寫回去 (這段時間紀錄可能變了，要重新讀)
+        items = load_history()
+        for h in items:
+            if h["id"] == item_id:
+                h["result"]["summary"], h["result"]["summary_error"] = result["summary"], result["summary_error"]
+        HISTORY_FILE.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    return {"summary": result["summary"], "summary_error": result["summary_error"]}
+
+
 @app.get("/api/videos/{item_id}")
 def history_video(item_id: str):
     with history_lock:
@@ -292,5 +425,12 @@ def job_status(job_id: str):
     return {k: v for k, v in job.items() if k != "finished"}
 
 
+# 網頁：npm run build 的輸出 (要放在所有 /api 路由之後，才不會蓋掉 API)
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
+else:
+    print(f"找不到 {FRONTEND_DIST}：請先在 GUI/Frontend 執行 npm run build，否則只有 API 沒有網頁")
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host=HOST, port=PORT)
+    uvicorn.run(app, host=HOST, port=PORT, server_header=False, forwarded_allow_ips="127.0.0.1")

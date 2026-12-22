@@ -50,3 +50,6 @@ target/*
 .venv/
 .venv-paddleocr/
 venv/
+
+# Phase1 舊路線 (字幕條樣式) 的封存資料
+Data Preparation/Phase1-filter/_archive_old/

@@ -1,29 +1,3 @@
-"""用 Gemini 修正語音轉文字 (01voice.py / Breeze) 的繁體中文錯字，而且只能用畫面字幕裡的字來改。
-
-輸入：context_breeze/<part>/<n>/<start>_<end>.csv   (01voice.py 的輸出，欄位 start, end, text)
-文字庫：OCR_ROOT/<part>/<n>.csv   (Phase3 STT_check/gemini_pick_ocr.py 讀出的整支影片字幕，一欄 text，沒有時間)
-輸出：context_breeze_gemini/<part>/<n>/<start>_<end>.csv
-      欄位 start, end, text, original：text 是修正後的句子，original 是原本的句子 (方便對照)；
-      start、end 不變，句子數不變，所以 Phase5 STT/ 的程式可以直接讀 (把 STT_DIR 改成 context_breeze_gemini)。
-
-把 output_gemini 當成文字庫：
-    1. 每支影片 (<n>) 的 STT 句子跟「同一個 <n>」的文字庫 csv 一起送給 Gemini。
-       Gemini 在任何一句發現錯字時，從這個 <n> 的整份文字庫裡找正確的字詞 (不限同一時間的字幕)，
-       只回傳「哪一句、錯的字詞、正確的字詞」，不回傳整句 (整句回傳時 Gemini 會照字幕的斷句把字幕整行抄進來)。
-    2. 程式自己把錯的字詞換掉，再檢查一次：錯的字詞要真的在那一句裡，而且
-       a. 真正換掉的字 (去掉錯的字詞和正確的字詞前後相同的字)，連同正確的字詞裡前或後 CONTEXT 個字，
-          原封不動出現在這個 <n> 的文字庫裡 → 採用 (例如「考量尚樺」→「考量善化」，文字庫裡要有「善化」)；
-       b. 不然就逐段比對，每一段換上去的字連同句子裡前或後 CONTEXT 個字要出現在文字庫裡
-          (例如「首次募集」→「首次邀集」，字幕裡要有「邀集」或「次邀」)，
-          不符合的那一段還原成原本的字 (其他符合的地方照改)。只補字或只刪字的修改也還原。
-    3. 沒有文字庫的 <n> 不送給 Gemini，句子原樣寫出。
-
-一次請求送 N_PER_REQUEST 個 <n> (一支影片 = 一個 <n>，裡面所有片段的句子依時間順序排好一起送)，
-Gemini 看得到整支影片的上下文。一次送太多或 Gemini 失敗時，會自動把這次的句子切成兩半重送。
-
-執行後輸入 part：「13」、「13,14」或「all」(context_breeze 底下所有 part)。
-已經修正過的檔案 (輸出檔已存在) 會跳過；中斷後重新執行，會從還沒做完的檔案繼續。
-"""
 import csv
 import difflib
 import json
@@ -33,7 +7,6 @@ from pathlib import Path
 from google import genai
 from google.genai import types
 
-# ========== 設定 ==========
 API_KEY = ""          # 在這裡貼上 Gemini API key；留空就讀環境變數 GEMINI_API_KEY
                       # 注意：填了 key 之後不要 commit / push 到 GitHub (公開的 key 會被盜用)
 
@@ -86,7 +59,6 @@ SUBTITLES = {}   # 影片 (part/n) → [字幕, ...]
 LEXICON = {}     # 影片 (part/n) → 這支影片所有字幕接起來 (去掉空白)，用來檢查換上去的字
 
 
-# ---------------------------------------------------------------- Gemini
 def ask_gemini(items):
     """items = [(影片 part/n, 片段名稱, 句子), ...] (依順序) → ({編號(從 1 開始): [(錯的字詞, 正確的字詞), ...]}, usage)。"""
     lines, video, current = [], None, None
@@ -190,7 +162,6 @@ def restrict(original, new, lexicon):
     return "".join(out), kept, reverted
 
 
-# ---------------------------------------------------------------- 檔案
 def load_lexicon(part, n):
     """讀這支影片的文字庫 OCR_ROOT/<part>/<n>.csv (沒有就是空的)，存到 SUBTITLES / LEXICON。回傳行數。"""
     vid = f"{part}/{n}"

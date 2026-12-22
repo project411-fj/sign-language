@@ -1,25 +1,3 @@
-"""找出影片裡「有手語員」的時段和手語員的位置，寫成 02style.py 的區間格式，存到 02intervals/。
-
-執行後輸入 part：「13」或「13,14」→ 處理 source_videos/<part>/ 底下所有 .mp4；直接按 Enter → 只處理 VIDEOS 列出的影片。
-
-手語員的位置可以在影片中途改變 (例如前段在右邊、後段在左邊的藍框裡)。對每一支 source_videos/<part>/<n>.mp4：
-  1. 找位置：每 DETECT_SEC 秒取一格整個畫面，用 YOLO Pose 找看得到手臂的人，依位置分群。
-     手語員會在同一個位置連續待很久 (MIN_RUN_SEC 以上)，新聞畫面裡的人鏡頭一換位置就變，
-     所以「累積出現夠久、而且曾經連續出現夠久」的位置才算手語員的位置 (最多 MAX_POSITIONS 個)。
-     每個位置的範圍畫在 02intervals/<part>/<n>_box.jpg 讓你確認。
-  2. 逐格判斷：每 SAMPLE_SEC 秒判斷一格「每個位置有沒有人」，前後兩次結果不同時，
-     中間的每一格都再判斷一次，邊界準確到格 (跟 02style.py 一樣的粗掃 + 細掃)。
-     最後整支影片一起決定每一格手語員在哪個位置：換位置要付代價，所以新聞畫面裡剛好有人
-     站在別的位置幾秒鐘，不會被當成手語員換位置 (見 decide())。
-  3. 連續在同一個位置的格合併成區間，補掉短暫偵測不到的空隙、去掉太短的區間，
-     寫到 02intervals/<part>/<n>_frames.txt，每行「起始格 結束格 範圍」，例如 1201 5400 0.12_0.95_0.62_0.93
-     (範圍 = TOP_BOTTOM_LEFT_RIGHT，03clipV2_13~.py 會把這個區間剪到 part_videos/<part>/<n>/<範圍>/)。
-另外會建好每個位置的 part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/ 資料夾。
-STT 路徑的影片可以直接：02signer_track.py → 03clipV2_13~.py，不用先裁字幕條畫面、也不用訓練樣式模型。
-
-GPU = True 時：影片用 ffmpeg 在顯卡上解碼 (NVDEC) 並縮小，只有縮小後的畫面搬回 CPU；YOLO 判斷也在顯卡上。
-"""
-import re
 import subprocess
 import threading
 from collections import deque
@@ -30,7 +8,6 @@ import numpy as np
 from tqdm import tqdm
 from ultralytics import YOLO
 
-# ========== 設定 ==========
 # 執行時直接按 Enter 才會用這裡：要處理的影片 → 手語員的位置
 #   (輸入 part 時處理整個 part；這裡有列到的影片會用這裡的設定，沒列到的自動找)
 #   None：程式自己找 (建議，可以找出多個位置)
@@ -45,10 +22,9 @@ BASE = Path(__file__).resolve().parent          # Data Preparation/Phase1-filter
 PROJECT = BASE.parents[1]                       # sign-language/
 SOURCE_ROOT = BASE.parent / "videos" / "source_videos"   # 輸入 part 時找 source_videos/<part>/*.mp4
 OUTPUT = BASE / "02intervals"                   # 02intervals/<part>/<n>_frames.txt
-PART_VIDEOS_ROOT = BASE.parent / "videos" / "part_videos"
-OVERWRITE = False      # 02intervals 裡已經有這支影片的結果 (例如 02style 的) 時：False = 跳過，True = 覆蓋
+OVERWRITE = False      # 02intervals 裡已經有這支影片的結果 時：False = 跳過，True = 覆蓋
 
-GPU = True             # True：影片在 NVIDIA 顯卡上解碼、縮小 (跟 01crop_text_13~.py 一樣)；False：用 CPU
+GPU = True             # True：影片在 NVIDIA 顯卡上解碼、縮小 ；False：用 CPU
 FFMPEG = "ffmpeg"      # 不在 PATH 就改成 ffmpeg.exe 完整路徑
 FFPROBE = "ffprobe"
 
@@ -79,14 +55,27 @@ MARGIN = 0.15             # 範圍往四周多留人的框寬 / 高的多少 (�
 SAMPLE_SEC = 0.5       # 粗掃間隔 (秒)
 MIN_GAP_SEC = 1.0      # 同一個位置的區間之間，空隙短於這個秒數就接起來 (偵測偶爾漏掉幾格)
 MIN_LEN_SEC = 2.0      # 短於這個秒數的區間丟掉
-FRAME_START = 1        # 寫出的格號 = 影片第幾格 + FRAME_START；跟 01frames_crop 的 frame_000001.jpg = 第 0 格一致
+FRAME_START = 1        # 寫出的格號 = 影片第幾格 + FRAME_START；03clipV3.py 用同樣的 FRAME_START 換算回時間
+
+# ---------- 修正區間頭尾、算裁切範圍 (refine) ----------
+# 逐格判斷只看「這個位置有沒有人」，新聞畫面裡剛好有人站在同一個位置，會被接到區間的頭尾。
+# refine 再用體型 (肩膀的位置和寬度) 和衣服顏色確認是不是手語員本人，只縮頭尾、不動中間，所以不會把一段切成兩段
+TRIM_RUN_SEC = 0.3        # 從頭 (尾) 往內找，連續這麼多秒都是手語員本人，就從那裡開始 (結束)
+TRIM_MAX_SEC = 8.0        # 最多縮這麼多秒；超過就不縮，標出來讓人確認
+TRIM_PAD = 5              # 縮完往外最多多留幾格 (淡入、漏偵測的格；已經是別人的格不留)
+REFINE_STEP = 5           # 區間中間每幾格取一格，用來算手語員的體型、顏色、裁切範圍
+SAME_SHIFT = 0.5          # 同一個人：肩膀中點的位移不到肩寬的這麼多倍
+SAME_WIDTH = (0.7, 1.4)   # 同一個人：肩寬是平常的幾倍
+SAME_COLOR = 0.6          # 同一個人：身體顏色的差異 (Bhattacharyya 距離，0 = 相同、1 = 完全不同)
+# 裁切範圍 (算法和參數同 Phase4 OCR/01cropV2.py，讓手語員在畫面裡的大小跟以前的 part 一致)
+CROP_SIDE = 0.10          # 人的框左右各多留框寬的多少
+CROP_BOTTOM = 0.05        # 髖部以下多留框高的多少
+CROP_PERCENTILE = 99.0    # 正方形要包住多少 % 的格
 
 ARM_POINTS = [7, 8, 9, 10]   # COCO 關鍵點：左手肘、右手肘、左手腕、右手腕
 COLORS = [(0, 0, 255), (0, 200, 0), (255, 0, 0), (0, 200, 255), (255, 0, 255)]   # 確認圖裡各位置的顏色 (BGR)
-BOX_RE = re.compile(r"\d+(\.\d+)?(_\d+(\.\d+)?){3}")
 
 
-# ---------------------------------------------------------------- 小工具
 def resolve(p):
     p = Path(p)
     return p if p.is_absolute() else PROJECT / p
@@ -106,27 +95,11 @@ def check_boxes(path, setting):
 
 
 def box_name(box):
-    """(0.2, 0.73, 0.1, 0.33) → "0.20_0.73_0.10_0.33" (跟 01crop_text_13~.py 相同)。"""
+    """(0.2, 0.73, 0.1, 0.33) → "0.20_0.73_0.10_0.33"。"""
     def fmt(v):
         s = f"{v:.4f}".rstrip("0")
         return s if len(s.split(".")[1]) >= 2 else f"{v:.2f}"
     return "_".join(fmt(v) for v in box)
-
-
-def make_clip_dirs(video, boxes):
-    """建立每個位置的 part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/；不再使用的空資料夾刪掉，有檔案的提醒。"""
-    parent = PART_VIDEOS_ROOT / video.parent.name / video.stem
-    keep = {parent / box_name(b) for b in boxes}
-    if parent.is_dir():
-        for old in parent.iterdir():
-            if old.is_dir() and old not in keep and BOX_RE.fullmatch(old.name):
-                if any(old.iterdir()):
-                    print(f"  注意：{old} 是舊的範圍而且裡面有檔案，請確認後手動刪除 "
-                          "(舊片段會跟這次剪的片段重複)")
-                else:
-                    old.rmdir()
-    for d in keep:
-        d.mkdir(parents=True, exist_ok=True)
 
 
 def iou(a, b):
@@ -142,7 +115,6 @@ def as_xyxy(box):
     return left, top, right, bottom
 
 
-# ---------------------------------------------------------------- 讀影片 (ffmpeg，GPU 解碼)
 def video_info(path):
     """(編碼格式, 寬, 高, fps, 總格數)。"""
     codec, w, h = subprocess.run(
@@ -166,7 +138,7 @@ def read_frames(video, every=1):
     select = f"select=not(mod(n\\,{every}))," if every > 1 else ""
     if GPU:
         decode = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", f"{codec}_cuvid"]   # h264_cuvid…
-        # 色彩標記改成一般的 BT.709 (有些 VP9 影片標錯會讓轉換失敗，跟 01crop_text_13~.py 相同的處理)
+        # 色彩標記改成一般的 BT.709 (有些 VP9 影片標錯會讓轉換失敗)
         vf = (f"{select}scale_cuda=w={ow}:h={oh}:interp_algo=bilinear,hwdownload,format=nv12,"
               "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
     else:
@@ -174,7 +146,7 @@ def read_frames(video, every=1):
         vf = f"{select}scale={ow}:{oh}:flags=area"
     cmd = [FFMPEG, "-nostdin", "-loglevel", "error", *decode, "-i", str(video), "-an",
            # setpts=N 依畫面順序重新編時間戳記，並沿用原影片的時間單位 (-enc_time_base demux)；
-           # 少了後者，29.97 fps 這類影片每一格都會印「non monotonically increasing dts」錯誤 (跟 01crop_text_13~.py 相同的處理)
+           # 少了後者，29.97 fps 這類影片每一格都會印「non monotonically increasing dts」錯誤
            "-vf", vf + ",setpts=N", "-fps_mode", "passthrough", "-enc_time_base", "demux",
            "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
     size = ow * oh * 3
@@ -213,7 +185,6 @@ def read_frames(video, every=1):
                        f"格數可能跟影片時間對不上)，最後幾行：\n    " + "\n    ".join(list(errors)[-3:]))
 
 
-# ---------------------------------------------------------------- YOLO
 def people_in(model, frames):
     """每一格裡看得到手臂的人 → [[(x1, y1, x2, y2), ...], ...] (佔畫面的比例)。"""
     out = []
@@ -256,7 +227,6 @@ def classify(model, frames, positions):
     return np.array([match_scores(p, positions) for p in people_in(model, frames)], np.float32).reshape(-1, len(positions))
 
 
-# ---------------------------------------------------------------- 1. 找位置
 def find_positions(model, video, preview):
     """自動找手語員的位置 → [(TOP, BOTTOM, LEFT, RIGHT), ...]，並畫確認圖。"""
     _, _, _, fps, total = video_info(video)
@@ -318,12 +288,14 @@ def find_positions(model, video, preview):
     for g in groups:
         presence, run = len(g["seen"]) * DETECT_SEC, longest_run(g["seen"]) * DETECT_SEC
         if presence >= MIN_PRESENCE_SEC and run >= MIN_RUN_SEC:
-            found.append({"boxes": g["boxes"], "seen": set(g["seen"]), "region": region(g["boxes"])})
-    # 範圍幾乎一樣的位置合併 (例如手語員只是稍微往旁邊站)
+            found.append({"boxes": list(g["boxes"]), "seen": set(g["seen"]), "region": region(g["boxes"]),
+                          "center": tuple(np.median(g["boxes"], 0))})
+    # 範圍幾乎一樣的位置合併 (例如手語員只是稍微往旁邊站)：比較的是各群的中位數框，而且合併後不更新
+    # (固定用出現最多那群的)；如果用合併後重算的範圍來比，範圍會越併越大，最後把手語員跟新聞畫面裡的人串成一個大框
     found.sort(key=lambda f: -len(f["seen"]))
     merged = []
     for f in found:
-        k = next((k for k, m in enumerate(merged) if iou(f["region"], m["region"]) >= MERGE_IOU), -1)
+        k = next((k for k, m in enumerate(merged) if iou(f["center"], m["center"]) >= MERGE_IOU), -1)
         if k >= 0:
             merged[k]["boxes"] += f["boxes"]
             merged[k]["seen"] |= f["seen"]
@@ -377,7 +349,6 @@ def find_positions(model, video, preview):
     return positions
 
 
-# ---------------------------------------------------------------- 2. 逐格判斷
 def scan(model, video, positions, bar):
     """逐格算每個位置的符合程度 → (np.array(格數, 位置數)，fps，實際判斷了幾格)。
     粗掃：每 SAMPLE_SEC 秒判斷一格；前後兩個取樣點「有人符合的位置」不同時，中間逐格判斷；其餘的格沿用前一個取樣點。"""
@@ -472,7 +443,151 @@ def to_intervals(labels, fps):
     return [(s, e, k) for s, e, k in merged if e - s + 1 >= MIN_LEN_SEC * fps]
 
 
-# ---------------------------------------------------------------- 主程式
+def _signer_obs(result, frame, ref_box):
+    """這一格裡框最接近 ref_box 的人 → {"box", "kp", "geo": (肩膀中點 x, y, 肩寬), "hist": 身體顏色}；沒有人 → None"""
+    if result.boxes is None or not len(result.boxes) or result.keypoints is None or result.keypoints.conf is None:
+        return None
+    boxes = result.boxes.xyxyn.cpu().numpy()
+    i = int(np.argmax([iou(b, ref_box) for b in boxes]))
+    xy, conf = result.keypoints.xyn[i].cpu().numpy(), result.keypoints.conf[i].cpu().numpy()
+    h, w = frame.shape[:2]
+    x1, x2 = sorted((xy[5, 0], xy[6, 0]))
+    y1, y2 = (xy[5, 1] + xy[6, 1]) / 2, max(xy[11, 1], xy[12, 1])
+    body = frame[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)]
+    hist = None
+    if body.shape[0] * body.shape[1] > 16:
+        hist = cv2.calcHist([cv2.cvtColor(body, cv2.COLOR_BGR2HSV)], [0, 1, 2], None, [12, 4, 4],
+                            [0, 180, 0, 256, 0, 256]).ravel()
+        hist = hist / hist.sum()
+    return {"box": boxes[i], "xy": xy, "conf": conf, "hist": hist, "geo": np.array([(x1 + x2) / 2, y1, x2 - x1])}
+
+
+def _observe(model, cap, s, e, ref_box, edge, bar):
+    """讀區間 [s, e]：頭尾 edge 格每格都看，中間每 REFINE_STEP 格看一格 → {格號: _signer_obs}"""
+    w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    scale = min(1.0, SCAN_SIZE / max(w, h))
+    size = (round(w * scale), round(h * scale))
+    out, ids, frames = {}, [], []
+
+    def flush():
+        if frames:
+            results = model.predict(frames, imgsz=SCAN_SIZE, conf=PERSON_CONF, device=DEVICE, verbose=False)
+            for i, frame, r in zip(ids, frames, results):
+                out[i] = _signer_obs(r, frame, ref_box)
+            ids.clear()
+            frames.clear()
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, s)
+    for i in range(s, e + 1):
+        if not cap.grab():
+            break
+        bar.update()
+        if i - s < edge or e - i < edge or i % REFINE_STEP == 0:
+            frames.append(cv2.resize(cap.retrieve()[1], size, interpolation=cv2.INTER_AREA))
+            ids.append(i)
+            if len(frames) == BATCH:
+                flush()
+    flush()
+    return out
+
+
+def _color_diff(ob, ref):
+    if ob is None or ob["hist"] is None:
+        return 1.0
+    return cv2.compareHist(ob["hist"].astype(np.float32), ref.astype(np.float32), cv2.HISTCMP_BHATTACHARYYA)
+
+
+def _median_hist(obs):
+    hists = [ob["hist"] for ob in obs if ob is not None and ob["hist"] is not None]
+    return None if not hists else np.median(hists, 0) / max(np.median(hists, 0).sum(), 1e-9)
+
+
+def _crop_box(obs, w, h):
+    """手語員本人的格 → 正方形裁切範圍 (TOP, BOTTOM, LEFT, RIGHT)，跟 Phase4 OCR/01cropV2.py 的 square_roi 相同。"""
+    rois = []
+    for ob in obs:
+        if min(ob["conf"][11], ob["conf"][12]) < KPT_CONF:
+            continue
+        x1, y1, x2, y2 = ob["box"] * [w, h, w, h]
+        side, bottom = (x2 - x1) * CROP_SIDE, ob["xy"][11:13, 1].max() * h + (y2 - y1) * CROP_BOTTOM
+        rois.append((x1 - side, y1, x2 + side, bottom))
+    if not rois:
+        return None
+    r = np.clip(np.array(rois), 0, [w, h, w, h])
+    cx, cy = np.median((r[:, 0] + r[:, 2]) / 2), np.median((r[:, 1] + r[:, 3]) / 2)
+    sizes = 2 * np.max([cx - r[:, 0], r[:, 2] - cx, cy - r[:, 1], r[:, 3] - cy], axis=0)
+    size = int(min(np.ceil(np.percentile(sizes, CROP_PERCENTILE)), w, h)) // 2 * 2
+    x, y = (int(np.clip(round(c - size / 2), 0, m - size)) // 2 * 2 for c, m in ((cx, w), (cy, h)))
+    up = lambda v: min(1.0, float(np.ceil(v * 10000 - 1e-6) / 10000))   # 進位到小數 4 位：乘回像素再取整數還是同一格
+    return up(y / h), up((y + size) / h), up(x / w), up((x + size) / w)
+
+
+def refine(model, video, positions, intervals, bar):
+    """to_intervals 的區間 → [{"start", "end", "head", "tail" (各縮幾格), "box" (裁切範圍或 None), "warn"}, ...] (順序相同)
+    bar.update() 每讀一格呼叫一次，共 sum(區間長度) 次。"""
+    if not intervals:
+        return []
+    cap = cv2.VideoCapture(str(video))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    run, limit = max(1, round(TRIM_RUN_SEC * fps)), round(TRIM_MAX_SEC * fps)
+    try:
+        seen = [_observe(model, cap, s, e, person_box(positions[k]), limit + run, bar) for s, e, k in intervals]
+    finally:
+        cap.release()
+
+    # 手語員的衣服顏色：最長的區間一定是手語員，用它當標準
+    middle = [[ob for i, ob in o.items() if i % REFINE_STEP == 0] for o in seen]
+    longest = max(range(len(intervals)), key=lambda i: intervals[i][1] - intervals[i][0])
+    color = _median_hist(middle[longest])
+
+    out = []
+    for (s, e, _), obs, mid in zip(intervals, seen, middle):
+        item = {"start": s, "end": e, "head": 0, "tail": 0, "box": None, "warn": ""}
+        out.append(item)
+        signer = [ob for ob in mid if color is not None and _color_diff(ob, color) < SAME_COLOR]
+        if len(signer) < 0.5 * len(mid) or not signer:
+            item["warn"] = "多半不是同一個手語員，請確認要不要剪"
+            signer = [ob for ob in mid if ob is not None]
+            if signer:
+                item["box"] = _crop_box(signer, w, h)
+            continue
+        gx, gy, gw = np.median([ob["geo"] for ob in signer], 0)
+
+        def same_body(ob):
+            if ob is None:
+                return False
+            x, y, width = ob["geo"]
+            return (np.hypot((x - gx) * w, (y - gy) * h) < SAME_SHIFT * gw * w
+                    and SAME_WIDTH[0] < width / gw < SAME_WIDTH[1])
+
+        body = {i: same_body(ob) for i, ob in obs.items()}
+        sure = {i: body[i] and _color_diff(ob, color) < SAME_COLOR for i, ob in obs.items()}
+
+        def trim(order):
+            """order = 從頭 (或尾) 往內的格號 → 要縮幾格；TRIM_MAX_SEC 內找不到 → None"""
+            for j in range(min(limit, len(order) - run) + 1):
+                if all(sure.get(i, False) for i in order[j:j + run]):
+                    for _ in range(TRIM_PAD):        # 往外多留幾格：還是同一個體型、或只是沒偵測到人
+                        if j == 0 or not (body.get(order[j - 1]) or obs.get(order[j - 1], 0) is None):
+                            break
+                        j -= 1
+                    return j
+            return None
+
+        span = limit + run
+        head, tail = trim(range(s, min(e + 1, s + span))), trim(range(e, max(s - 1, e - span), -1))
+        if head is None or tail is None:
+            item["warn"] = f"{'開頭' if head is None else '結尾'}超過 {TRIM_MAX_SEC:g} 秒不像手語員，沒有自動縮，請確認"
+        head, tail = head or 0, tail or 0
+        if e - tail - (s + head) + 1 < MIN_LEN_SEC * fps:
+            head = tail = 0
+            item["warn"] = "幾乎都不是手語員，請確認要不要剪"
+        item.update(start=s + head, end=e - tail, head=head, tail=tail)
+        item["box"] = _crop_box([ob for i, ob in obs.items() if sure[i] and s + head <= i <= e - tail], w, h)
+    return out
+
+
 def videos_of_parts(answer):
     """「13」、「13,14」→ {source_videos/<part>/<n>.mp4: 設定}；VIDEOS 有列到的用它的設定，其他自動找 (None)。"""
     listed = {resolve(p).resolve(): s for p, s in VIDEOS.items()}
@@ -533,19 +648,17 @@ def main():
             scores, fps, tested = scan(model, video, positions, bar)
         labels = decide(scores, fps)
         intervals = to_intervals(labels, fps)
+        with tqdm(total=sum(e - s + 1 for s, e, _ in intervals), desc="  修正頭尾", unit="格") as bar:
+            refined = refine(model, video, positions, intervals, bar)
+        for r in refined:
+            if r["warn"]:
+                print(f"  注意 {r['start'] + FRAME_START}-{r['end'] + FRAME_START}：{r['warn']}")
+        intervals = [(r["start"], r["end"], k) for r, (_, _, k) in zip(refined, intervals)]
         used = sorted({k for _, _, k in intervals})
-        make_clip_dirs(video, [positions[k] for k in used])
-
-        # 格數要跟 01frames_crop (ffmpeg 一格一張) 一致，不然格號會跟 03clipV2 換算的時間對不上
-        frames_dir = BASE / "01frames_crop" / video.parent.name / f"{video.stem}_frames"
-        if frames_dir.is_dir():
-            jpgs = sum(1 for _ in frames_dir.glob("frame_*.jpg"))
-            if jpgs and jpgs != len(labels):
-                print(f"  注意：讀到 {len(labels)} 格，但 {frames_dir} 有 {jpgs} 張，格號可能有偏移")
 
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text("".join(f"{s + FRAME_START} {e + FRAME_START} {box_name(positions[k])}\n"
-                               for s, e, k in intervals), encoding="utf-8")
+        out.write_text("".join(f"{s + FRAME_START} {e + FRAME_START} {box_name(r['box'] or positions[k])}\n"
+                               for (s, e, k), r in zip(intervals, refined)), encoding="utf-8")
         covered = sum(e - s + 1 for s, e, _ in intervals)
         print(f"  完成：{len(labels)} 格 ({len(labels) / fps / 60:.1f} 分鐘)，判斷了 {tested} 格，"
               f"{len(intervals)} 個區間，有手語員 {covered / max(len(labels), 1):.0%} ({covered / fps / 60:.1f} 分鐘) → {out}")
@@ -554,7 +667,7 @@ def main():
             print(f"    位置 {k + 1} {box_name(positions[k])}：{sec / 60:.1f} 分鐘")
         results.append(out)
 
-    print("\n全部完成，下一步：03clipV2_13~.py (輸入 part)")
+    print("\n全部完成，下一步：03clipV3.py (輸入 part)；建議改用 Data Preparation/main.py 視窗版，可以勾選、修正手語員和確認區間")
     for r in results:
         print(f"  {r}")
     if found:

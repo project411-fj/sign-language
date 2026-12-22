@@ -1,29 +1,22 @@
-"""STT 版第 3 步：依 02find_sign_pauses.py 找到的切點，把關鍵點 (02combined，292 維) 切成一句一個 .npy。
-
-和 OCR/03split_npy.py 一樣，輸出也在 output/ (Data Training V2 只讀 output/)。
-標籤是 02pause/*.txt 每行冒號後的文字，也就是 02find_sign_pauses.py 從 context_breeze_gemini 的 .csv 讀的 text 欄
-(修正過錯字的語音句子，不是 original 欄的原始語音轉文字)。
-只處理 STT 路徑的 part (part_videos 裡有範圍資料夾的 part)；OCR 的 part 請用 OCR/03split_npy.py。
-執行後輸入 part：「13」、「13,14」或「all」(context_breeze_gemini 底下 STT 路徑的 part)。
-"""
+import csv
 import re
 from pathlib import Path
 
 import numpy as np
 from tqdm import tqdm
 
-# ================================================================ 路徑設定 (後面會再接 /<part>)
-# 讀含臉部的 292 維 (Phase4 的 03keypoint_combine.py 的輸出)
+# 不用臉部：只取手 + 身體 156 維 (輸入是 292 維含臉部的話，只取前 156 維)；輸出統一成約 30 fps
 NPY_DIR = "Data Preparation/Phase4-Keypoint/Keypoint_output/02combined"   # 完整的 .npy
 TXT_DIR = "Data Preparation/Phase5-Pause/output/02pause"                  # STT/02find_sign_pauses.py 的 OUT_DIR
-SEG_DIR = "Data Preparation/Phase5-Pause/output/03segments"               # 輸出分段 .npy (292 維)
-LABEL_DIR = "Data Preparation/Phase5-Pause/output/03labels"               # 輸出「分段檔名: 語音文字」的 .txt
+SEG_DIR = "Data/03segments"                                              # 輸出分段 .npy (156 維)，訓練資料放在 repo 根目錄的 Data/
+LABEL_DIR = "Data/03labels"                                              # 輸出「分段檔名: 語音文字」的 .txt
 STT_DIR = "Data Preparation/Phase2-STT/context_breeze_gemini"            # all：這裡有的 part 才處理
 PART_VIDEOS_DIR = "Data Preparation/videos/part_videos"                  # 用來判斷是不是 STT 路徑的 part
 BOX_RE = re.compile(r"\d+(\.\d+)?(_\d+(\.\d+)?){3}")                  # STT 路徑的範圍資料夾，例如 0.20_0.73_0.10_0.33
-FEAT_DIM = 292                 # 手 128 + 身體 28 + 臉 136
+FEAT_DIM = 156                 # 手 128 + 身體 28 (不含臉)
+FPS_DIR = "Data Preparation/Phase5-Pause/output/01fps"                  # STT/01get_fps.py 的輸出 (fps_<part>.csv)
+TARGET_FPS = 30               # 59.94 fps 的片段每 2 格取 1 格，訓練資料的時間尺度才一致
 
-# ================================================================ 參數設定
 TXT_SUFFIX = "_frames"     # 000600_001507.npy -> 000600_001507_frames.txt
 FRAME_OFFSET = 0           # .txt 的 frame 編號 + FRAME_OFFSET = .npy 的列索引 (跟 find_sign_pauses.py 一樣)
 
@@ -42,12 +35,27 @@ def read_ranges(path):
     return ranges
 
 
-def split_file(npy_path, txt_path, seg_dir, label_path):
-    """切一個 .npy，回傳切出的段數。"""
+def load_fps_table(csv_path):
+    """{子資料夾/檔名: fps}，1/000600_001507_upper_body.mp4 -> 1/000600_001507"""
+    with Path(csv_path).open(encoding="utf-8-sig") as f:
+        return {
+            Path(row["filename"]).with_suffix("").as_posix().removesuffix("_upper_body"): float(row["fps"])
+            for row in csv.DictReader(f)
+        }
+
+
+def frame_step(fps):
+    """每幾格取 1 格，讓輸出接近 TARGET_FPS：59.94 → 2，29.97 / 30 → 1。"""
+    return max(1, round(fps / TARGET_FPS))
+
+
+def split_file(npy_path, txt_path, seg_dir, label_path, fps):
+    """切一個 .npy，回傳切出的段數。切點是原始 fps 的格數，切完再依 fps 取樣成約 TARGET_FPS。"""
     arr = np.load(npy_path)
-    if arr.ndim != 2 or arr.shape[1] != FEAT_DIM:
-        raise ValueError(f"應該是 {FEAT_DIM} 維 (含臉部)，收到 {arr.shape}；請用 Phase4 的 03keypoint_combine.py 重新產生")
-    T = len(arr)
+    if arr.ndim != 2 or arr.shape[1] < FEAT_DIM:
+        raise ValueError(f"至少要 {FEAT_DIM} 維 (手 + 身體)，收到 {arr.shape}")
+    arr = arr[:, :FEAT_DIM]                         # 含臉部的 292 維也只取手 + 身體
+    T, step = len(arr), frame_step(fps)
     ranges = read_ranges(txt_path)
     digits = max(2, len(str(len(ranges) - 1)))      # 超過 100 句時自動變成 3 位數
 
@@ -61,7 +69,7 @@ def split_file(npy_path, txt_path, seg_dir, label_path):
         if s > T - 1:                               # 整句都在 .npy 之外
             continue
         name = f"{npy_path.stem}_s{i:0{digits}d}"
-        np.save(seg_dir / f"{name}.npy", arr[max(s, 0): min(e, T - 1) + 1])
+        np.save(seg_dir / f"{name}.npy", arr[max(s, 0): min(e, T - 1) + 1: step])
         lines.append(f"{name}: {text}\n")
 
     label_path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +99,11 @@ def run_part(part):
     npy_dir, txt_dir = Path(NPY_DIR) / part, Path(TXT_DIR) / part
     seg_dir, label_dir = Path(SEG_DIR) / part, Path(LABEL_DIR) / part
     failed_log = Path(__file__).parent / f"failed_segments_part_{part}.txt"
+    fps_csv = Path(FPS_DIR) / f"fps_{part}.csv"
+    if not fps_csv.exists():
+        print(f"part {part}：找不到 {fps_csv}，請先跑 01get_fps.py，跳過")
+        return
+    fps_table = load_fps_table(fps_csv)
 
     # 有失敗紀錄就只跑紀錄裡的檔案，否則跑整個 part (名稱如 1/000600_001507)
     if failed_log.exists():
@@ -118,6 +131,7 @@ def run_part(part):
                 txt_dir / rel.parent / f"{rel.name}{TXT_SUFFIX}.txt",
                 seg_dir / rel.parent,
                 label_dir / f"{name}.txt",
+                fps_table[name],
             )
         except Exception as exc:
             failed.append((name, f"{type(exc).__name__}: {exc}"))

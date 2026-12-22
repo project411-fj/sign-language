@@ -1,12 +1,3 @@
-"""STT 版第 1 步：讀每個片段的 fps (和 OCR/01get_fps.py 的輸出一樣)。
-
-輸入：videos/keypoint_videos/<part>/<n>/<start>_<end>_upper_body.mp4   (Phase4 01cropV2.py 的輸出)
-輸出：output/01fps/fps_<part>.csv (欄位 filename, fps)；02find_sign_pauses.py 用它把語音的秒數換成格數。
-
-OCR 和 STT 的結果都放在 output/ (一個 part 只會走其中一條)。這支只處理 STT 路徑的 part
-(part_videos/<part>/<n>/ 底下有範圍資料夾的 part)，輸入 all 也不會動到 OCR 的 part。
-執行後輸入 part：「13」、「13,14」或「all」。
-"""
 import csv
 import math
 import re
@@ -15,7 +6,6 @@ from pathlib import Path
 import cv2
 from tqdm import tqdm
 
-# ================================================================ 路徑設定 (後面會再接 /<part>)
 VIDEO_DIR = Path("Data Preparation/videos/keypoint_videos")
 FPS_DIR = Path("Data Preparation/Phase5-Pause/output/01fps")          # 裡面是 fps_<part>.csv
 PART_VIDEOS_DIR = Path("Data Preparation/videos/part_videos")     # 用來判斷是不是 STT 路徑的 part

@@ -1,11 +1,3 @@
-"""STT 版第 2 步：在語音句子的邊界附近找手語員動作停下來的地方，調整每句的起訖格。
-
-演算法和 OCR/02find_sign_pauses.py 相同，但錨點改用語音句子的時間，參數也依語音和手語的時間關係重新調過 (見參數設定)：
-讀 Phase2 02gemini_correct.py 的 context_breeze_gemini/<part>/<n>/<start>_<end>.csv (秒)，用 01get_fps.py 的 fps 換成格數。
-輸出和 OCR 版放在同一個 output/02pause/ (格式也一樣：「起始格-結束格: 文字」)；一個 part 只會走 OCR 或 STT 其中一條。
-只處理 STT 路徑的 part (part_videos 裡有範圍資料夾的 part)。
-執行後輸入 part：「13」、「13,14」或「all」(context_breeze 底下 STT 路徑的 part)。
-"""
 import csv
 import math
 import re
@@ -20,7 +12,6 @@ from tqdm import tqdm
 
 warnings.filterwarnings("ignore")   # 執行時只顯示進度條
 
-# ================================================================ 路徑設定 (後面會再接 /<part>)
 NPY_DIR = "Data Preparation/Phase4-Keypoint/Keypoint_output/02combined"
 STT_DIR = "Data Preparation/Phase2-STT/context_breeze_gemini"       # Phase2 02gemini_correct.py 的輸出 (用字幕文字庫修正過錯字的語音句子)
 PART_VIDEOS_DIR = "Data Preparation/videos/part_videos"             # 用來判斷是不是 STT 路徑的 part
@@ -28,7 +19,6 @@ OUT_DIR = "Data Preparation/Phase5-Pause/output/02pause"
 FPS_CSV = "Data Preparation/Phase5-Pause/output/01fps"              # 裡面是 fps_<part>.csv (STT/01get_fps.py 寫的)
 PLOT_DIR = "Data Preparation/Phase5-Pause/output/02check_plots"  # 不想畫圖就改成 None
 
-# ================================================================ 參數設定
 TXT_SUFFIX = "_frames"     # 輸出檔名：000600_001507.npy -> 000600_001507_frames.txt (和 OCR 版一樣)
 # 以下參數依 part 13 (785 支片段) 量出來的語音時間和手語動作能量的關係設定：
 #   - 片段開頭：手語員開始動的時間 ≈ 第一句語音開始 (中位數 -0.07 秒，一半落在 -0.8~+0.7 秒)
@@ -48,7 +38,6 @@ MIN_LEN = 0.3              # 每句至少幾秒
 MERGE_GAP = 1.5            # 兩句語音間隔小於幾秒就共用一個切點 (語音空白通常不到 1 秒，手語員在這段空白之後才停)
 FRAME_OFFSET = 0           # 秒數換出來的格 + FRAME_OFFSET = .npy 的列索引
 
-# ---------------------------------------------------------------- 特徵位置
 HANDS = slice(0, 126)          # 左手 0:63、右手 63:126，各 21 點 (x, y, z)
 HAND_FLAGS = slice(126, 128)   # 左手、右手是否存在
 POSE = slice(128, 155)         # 9 點 (x, y, conf)：鼻、左右肩、左右肘、左右腕、左右髖
@@ -67,7 +56,6 @@ ORDER_PENALTY = 1e3     # 違反順序 / 最短長度的懲罰
 BOX_RE = re.compile(r"\d+(\.\d+)?(_\d+(\.\d+)?){3}")   # STT 路徑的範圍資料夾，例如 0.20_0.73_0.10_0.33
 
 
-# ---------------------------------------------------------------- 寫 txt
 @dataclass
 class Segment:
     start: int
@@ -83,7 +71,6 @@ def write_segments(path, segs):
     )
 
 
-# ---------------------------------------------------------------- 讀語音句子 (Phase2 01voice.py 的 .csv)
 def to_frames(start, end, fps):
     """秒 → 格 (兩端都含)：第 i 格涵蓋 [i/fps, (i+1)/fps)。"""
     first = math.floor(start * fps + 1e-6)
@@ -120,7 +107,6 @@ def load_fps_table(csv_path):
         }
 
 
-# ---------------------------------------------------------------- 動作能量
 def interp_missing(xy, ok):
     """沒偵測到的 frame 用前後的值線性內插。"""
     idx = np.arange(len(xy))
@@ -183,7 +169,6 @@ def motion_energy(arr, fps):
     return energy / robust_scale(energy)
 
 
-# ---------------------------------------------------------------- 找停頓點
 @dataclass
 class Boundary:
     anchor: int        # STT 給的 frame
@@ -280,7 +265,6 @@ def find_pauses(energy, bounds, fps):
             bounds[i].frame = min(T - 1, bounds[i - 1].frame + 1)
 
 
-# ---------------------------------------------------------------- 單一檔案
 def align_file(npy_path, csv_path, out_path, fps, plot_path):
     arr = np.nan_to_num(np.load(npy_path).astype(np.float32))
     T = len(arr)
@@ -333,7 +317,6 @@ def save_plot(path, energy, old, new):
     plt.close(fig)
 
 
-# ---------------------------------------------------------------- 主程式
 def run_part(part):
     if not is_stt_part(part):
         print(f"part {part}：part_videos 裡沒有範圍資料夾或 crop_boxes.csv，不是 STT 路徑的 part (OCR 的 part 請用 OCR/ 的程式)，跳過")

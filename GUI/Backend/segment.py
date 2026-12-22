@@ -1,24 +1,12 @@
-"""依手語員的動作停頓，把一段手語員片段的關鍵點切成一句一句。
-
-訓練資料 (Data Preparation/Phase5-Pause/STT/02find_sign_pauses.py) 是用語音句子的時間當錨點，
-在附近找手語員動作停下來的地方；上傳的影片沒有語音句子，所以這裡只用動作停頓：
-    1. 動作能量 motion_energy() 跟訓練時完全相同 (1.0 = 這段片段一般的動作量)
-    2. 頭尾手語員沒在動的部分去掉 (跟訓練時一樣，句首切在「靜止快結束時」、句尾切在「靜止開始後不久」)
-    3. 能量低於 PAUSE_THR 的局部最低點都是候選切點，從最深的停頓開始切，切完兩邊都要至少 MIN_SEG_SEC 秒
-    4. 還是比 MAX_SEG_SEC 長的句子，在裡面能量最低的地方再切
-訓練資料的句子長度：中位數約 3 秒，90% 在 5.5 秒以內，最長約 9 秒。
-"""
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.signal import find_peaks
 
-# ========== 切句參數 ==========
 PAUSE_THR = 0.5        # 動作能量低於這個才算停頓 (跟 02find_sign_pauses.py 相同)
 HOLD_SEC = 0.3         # 句首 / 句尾離靜止區間邊緣多遠 (跟 02find_sign_pauses.py 的 hold 相同)
 MIN_SEG_SEC = 1.5      # 每句至少幾秒
 MAX_SEG_SEC = 8.0      # 每句最多幾秒
 
-# ========== 動作能量 (跟 02find_sign_pauses.py 相同) ==========
 HANDS = slice(0, 126)
 HAND_FLAGS = slice(126, 128)
 POSE = slice(128, 155)
@@ -88,7 +76,6 @@ def motion_energy(arr, fps):
     return energy / robust_scale(energy)
 
 
-# ---------------------------------------------------------------- 切句
 def low_run(energy, t):
     """以 t 為中心，能量低於停頓門檻的連續範圍。"""
     a = b = t

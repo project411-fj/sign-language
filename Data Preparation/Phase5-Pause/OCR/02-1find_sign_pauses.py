@@ -1,15 +1,3 @@
-"""OCR 版第 2-1 步：把每句頭尾「畫面中沒有人」的 frame 去掉。
-
-02find_sign_pauses.py 只看動作能量找切點；人不在畫面時動作能量很低，會被當成「靜止」，
-而且句首切點最多只能離字幕錨點 2 秒，所以像「0~5 秒沒有人、字幕從 0 秒開始」時，
-第一句會帶進一大段沒有人的 frame。這支在 02 之後、03split_npy.py 之前執行：
-    - 句首往後推到第一個「有人」的 frame，句尾往前收到最後一個「有人」的 frame
-    - 「有人」= YOLO pose 或 MediaPipe 左右手任一偵測到，且連續至少 MIN_PRESENT_RUN 秒 (避免單格誤判)
-    - 整句都沒有人的句子直接刪掉 (03split_npy.py 就不會切出這段)
-直接覆寫 output/02pause/ 的 .txt (格式不變)；重跑結果一樣，可以重複執行。
-只處理 OCR 路徑的 part；STT 路徑的 part (part_videos 裡有範圍資料夾的 part) 會跳過。
-執行後輸入 part：「3」、「3,6,8」或「all」(02pause 底下 OCR 路徑的 part)。
-"""
 import csv
 import re
 from pathlib import Path
@@ -17,18 +5,15 @@ from pathlib import Path
 import numpy as np
 from tqdm import tqdm
 
-# ================================================================ 路徑設定 (後面會再接 /<part>)
 NPY_DIR = r"Data Preparation\Phase4-Keypoint\Keypoint_output\02combined"
 PAUSE_DIR = r"Data Preparation\Phase5-Pause\output\02pause"        # 02find_sign_pauses.py 的 OUT_DIR，讀完直接覆寫
 FPS_CSV = r"Data Preparation\Phase5-Pause\output\01fps"            # 裡面是 fps_<part>.csv
 PART_VIDEOS_DIR = r"Data Preparation\videos\part_videos"           # 用來判斷是不是 STT 路徑的 part
 
-# ================================================================ 參數設定
 TXT_SUFFIX = "_frames"     # 000600_001507.npy -> 000600_001507_frames.txt
 MIN_PRESENT_RUN = 0.2      # 連續偵測到人至少幾秒才算「有人」
 FRAME_OFFSET = 0           # .txt 的 frame 編號 + FRAME_OFFSET = .npy 的列索引
 
-# ---------------------------------------------------------------- 特徵位置 (跟 02find_sign_pauses.py 一樣)
 HAND_FLAGS = slice(126, 128)   # 左手、右手是否存在
 POSE_FLAG = 155                # YOLO pose 是否存在
 
@@ -87,9 +72,8 @@ def trim_file(npy_path, txt_path, fps):
 
 
 def run_part(part):
-    if is_stt_part(part):
-        print(f"[跳過] part {part}: 是 STT 路徑的 part")
-        return
+    # 只有輸入 all 時才排除 STT 路徑的 part (見 main())；Phase1 main.py 剪的片段都有 crop_boxes.csv，
+    # 但現在 Phase3～5 一律走 OCR 路徑，直接指定的 part 就照做
     pause_dir = Path(PAUSE_DIR) / part
     if not pause_dir.is_dir():
         print(f"[跳過] part {part}: {pause_dir} 不存在，請先跑 02find_sign_pauses.py")

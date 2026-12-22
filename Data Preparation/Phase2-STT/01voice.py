@@ -1,17 +1,3 @@
-"""語音轉文字：用 Breeze-ASR-25 (聯發科創新基地，針對台灣華語與中英夾雜微調的 Whisper) 轉出 part_videos 每個片段的主播語音。
-
-執行後輸入 part：「3」、「1,2,5」或「all」(part_videos 底下所有 part)
-輸入可以是 part_videos/<part>/<n>/<start>_<end>.mp4，或 STT 路徑的 part_videos/<part>/<n>/<TOP>_<BOTTOM>_<LEFT>_<RIGHT>/<start>_<end>.mp4。
-輸出 context_breeze/<part>/<n>/<start>_<end>.csv (欄位 start, end, text)；已經轉過的片段會跳過。
-輸入與輸出格式和 voice.py (faster-whisper large-v3) 相同，只是輸出到另一個資料夾，方便兩者比較。
-
-時間戳記：Whisper 系列模型的句子時間是一句接一句排下去的 (上一句的 end = 下一句的 start)，
-句子之間的停頓會被算進前後句裡。所以這裡另外用 Silero VAD 找出「實際有人聲」的區間，
-把每一句的 start / end 對齊到最近的停頓邊緣 (詳見 refine_timestamps)，句子之間就會留下真正的停頓。
-
-需要的套件：torch、transformers、av、opencc、tqdm、numpy、silero-vad
-(第一次執行會從 Hugging Face 下載 Breeze 模型，約 3 GB；Silero VAD 的模型包含在 pip 套件裡)
-"""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -35,7 +21,6 @@ DECODE_WORKERS = 4     # 在背景解碼音訊的執行緒數；GPU 一次只轉
 PREFETCH = 8           # 最多先解碼好幾支等著轉 (避免整個 part 的音訊同時放在記憶體裡)
 SKIP_EXISTING = True   # 已經有 .csv 的片段就跳過 (輸入 all 時不會把舊的 part 重做一次)；要重做就改成 False
 
-# ---- 用 VAD 修正時間戳記 ----
 VAD_REFINE = True          # False：直接輸出模型給的時間 (句子會首尾相接)
 VAD_MIN_SILENCE_MS = 150   # 至少停頓這麼久才算句子間的空白 (太小會把字和字之間的空隙也當成停頓)
 VAD_SPEECH_PAD_MS = 30     # 人聲區間前後各多留一點，避免切到字頭字尾

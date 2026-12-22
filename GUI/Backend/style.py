@@ -1,13 +1,3 @@
-"""判斷每一格是不是目標節目 (看字幕條的樣式)，只有目標節目的片段才辨識，其餘忽略。
-
-做法跟訓練資料相同：Data Preparation/Phase1-filter/02style.py
-    ffmpeg 裁出字幕條 (高 80.5%~88%、寬從 27% 開始) → bicubic 放大 2 倍 → JPEG q10
-    → crop_subtitle() 取左邊 3 倍高度的寬度、縮成 320×320 → 樣式模型判斷 → target 機率 >= 0.9 才算
-    粗掃 + 細掃：每 SAMPLE_SEC 秒判斷一格，前後兩個取樣格結果不同時，中間每一格都再判斷。
-那邊的裁切、放大、壓縮或模型改了，這裡也要跟著改，否則模型看到的畫面會和訓練時不一樣。
-
-模型檔：GUI/Backend/models/style/ 裡唯一的 .pt (02style.py 用的 style_model/best~12.pt)
-"""
 import io
 import subprocess
 import threading
@@ -21,7 +11,6 @@ from ultralytics import YOLO
 
 import video
 
-# ========== 設定 (跟 02style.py 相同) ==========
 WEIGHTS = next((Path(__file__).resolve().parent / "models" / "style").glob("*.pt"))
 TOP, BOTTOM, LEFT = 0.805, 0.88, 0.27
 SCALE = 2
@@ -46,7 +35,6 @@ def crop_subtitle(img):
     return img.crop((0, 0, min(w, 3 * h), h)).resize((CROP_SIZE, CROP_SIZE))
 
 
-# ---------------------------------------------------------------- 讀字幕條 (跟 02style.py 的 read_jpegs 相同)
 def ffmpeg_jpegs(cmd):
     """執行 ffmpeg (輸出 mjpeg 到 stdout)，逐格 yield JPEG bytes。"""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -101,7 +89,6 @@ def read_jpegs(path, meta):
                                    lambda: ffmpeg_jpegs(command(False)))
 
 
-# ---------------------------------------------------------------- 判斷
 def classify(jpegs):
     """[JPEG bytes, ...] → np.array([是不是目標節目, ...])"""
     out = []
@@ -156,16 +143,10 @@ def scan(path, meta, progress=None):
     return np.concatenate(out) if out else np.zeros(0, bool)
 
 
-def keep_target(intervals, target, fps, min_len_sec):
-    """手語員區間 [(起, 迄, 框), ...] 只留目標節目的部分；切開後短於 min_len_sec 的丟掉。"""
-    out = []
-    for s, e, box in intervals:
-        seg = np.r_[False, target[s:e + 1], False].astype(np.int8)
-        edges = np.diff(seg)
-        for a, b in zip(np.where(edges == 1)[0], np.where(edges == -1)[0]):
-            if b - a >= min_len_sec * fps:
-                out.append((s + int(a), s + int(b) - 1, box))
-    return out
+def to_intervals(target):
+    """[是不是目標節目, ...] → 連續的目標節目格 [(起, 迄), ...] (格號從 0 開始，兩端都含)，跟 02style.py 相同。"""
+    edges = np.diff(np.r_[0, target.astype(np.int8), 0])
+    return [(int(a), int(b) - 1) for a, b in zip(np.where(edges == 1)[0], np.where(edges == -1)[0])]
 
 
 def warmup():

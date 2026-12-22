@@ -40,7 +40,6 @@ body { margin: 0; background: var(--bg); }
 
 .page { min-width: 0; }
 
-/* ---------- 側邊欄：近期紀錄 ---------- */
 .sidebar {
   position: sticky;
   top: 16px;
@@ -94,11 +93,87 @@ h1 { margin: 0 0 4px; font-size: 28px; }
   transition: border-color 0.15s, background 0.15s;
 }
 .drop:hover, .drop.dragging { border-color: var(--accent); background: var(--accent-soft); }
-.drop video { width: 100%; max-height: 420px; background: #000; display: block; }
+.drop.has-files { align-items: stretch; justify-content: stretch; padding: 12px; min-height: 0; }
+.uploads {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 12px;
+}
+.upload {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background: var(--bg);
+  cursor: default;
+  min-width: 0;
+}
+.upload.done { cursor: pointer; }
+.upload.done:hover, .upload.active { border-color: var(--accent); }
+.upload.add { cursor: pointer; background: none; border: 2px dashed var(--border); }
+.upload.add:hover { border-color: var(--accent); }
+.u-thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #aaa;
+  font-size: 13px;
+}
+.upload.add .u-thumb { background: none; color: var(--accent); font-size: 14px; }
+.u-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.u-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 16px;
+  line-height: 24px;
+}
+.u-remove:hover { background: var(--error); }
+.u-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.u-status { font-size: 12px; color: var(--muted); }
+.upload.running .u-status { color: var(--accent); }
+.upload.done .u-status { color: var(--ok, #16a34a); }
+.upload.error .u-status { color: var(--error); }
+.now { margin: 14px 0 0; font-size: 14px; color: var(--muted); }
 
 .hint { text-align: center; color: var(--muted); line-height: 1.8; }
 .hint strong { color: var(--accent); }
 .hint span { display: block; font-size: 13px; }
+
+.modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.modes button {
+  background: var(--card);
+  color: var(--text, inherit);
+  border: 1px solid var(--border);
+  padding: 6px 16px;
+  font-size: 14px;
+}
+.modes button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.mode-hint { color: var(--muted); font-size: 13px; }
 
 .actions {
   display: flex;
@@ -181,12 +256,16 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 .sentences { list-style: none; margin: 0; padding: 0; }
 .sentences li {
-  display: flex;
-  gap: 16px;
-  align-items: flex-start;
   padding: 10px 0;
   border-top: 1px solid var(--border);
 }
+.sentences .row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+.sentences .row .body { flex: 1; min-width: 0; }
+.sentences .row .sentence { margin-top: 6px; }
 .sentences li:first-child { border-top: none; }
 .sentences .time {
   flex: none;
@@ -196,9 +275,23 @@ button:disabled { opacity: 0.5; cursor: default; }
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
-.words { display: flex; flex-wrap: wrap; gap: 6px; }
-.word { font-size: 20px; font-weight: 600; }
-.word + .word::before { content: "·"; margin-right: 6px; color: var(--muted); font-weight: 400; }
+.words { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.words .label { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.words .none { padding-top: 0; font-size: 13px; }
+.chip {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+}
+.chip.maybe {
+  background: none;
+  color: var(--muted);
+  border: 1px dashed var(--border);
+  font-weight: 400;
+}
 .none { color: var(--muted); font-size: 14px; padding-top: 4px; }
 .candidates { margin-top: 4px; font-size: 13px; color: var(--muted); }
 .sentence {
@@ -211,14 +304,70 @@ button:disabled { opacity: 0.5; cursor: default; }
   line-height: 1.6;
 }
 .sentence .label { display: block; font-size: 12px; color: var(--muted); }
-.sentences li > div { flex: 1; min-width: 0; }
-.sentence ol { margin: 2px 0 0; padding-left: 1.4em; }
-.sentences .sentence li { display: list-item; padding: 1px 0; border-top: none; }
-.result .player {
-  width: 100%;
-  max-height: 420px;
+.sentence p { margin: 2px 0 0; }
+.tabs {
+  display: flex;
+  gap: 4px;
   margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.tabs button {
+  background: none;
+  color: var(--muted);
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  padding: 8px 14px;
+  font-size: 14px;
+}
+.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+
+/* 回放一句：有 roi 時是正方形框，影片放大平移只露出手語員 */
+.clip { margin: 10px 0 4px; }
+.clip .frame {
+  position: relative;
+  width: min(100%, 420px);
   background: #000;
   border-radius: 8px;
-  display: block;
+  overflow: hidden;
+  cursor: pointer;
 }
+.clip .frame video { display: block; width: 100%; max-height: 420px; }
+.clip .frame.square { aspect-ratio: 1; }
+.clip .frame.square video { position: absolute; max-width: none; max-height: none; height: auto; }
+.clip .overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 22px;
+  background: rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+.clip-bar {
+  display: flex;
+  justify-content: space-between;
+  width: min(100%, 420px);
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.clip-bar .link { color: var(--accent); }
+
+.summary h3 { margin: 4px 0 10px; font-size: 20px; }
+.summary ul { margin: 0 0 12px; padding-left: 1.3em; font-size: 16px; line-height: 1.8; }
+.summary li + li { margin-top: 4px; }
+.summary .error { margin-bottom: 10px; }
+.summary button.link { color: var(--accent); padding: 2px 0; }
+
+.back { margin-bottom: 16px; }
+button.secondary {
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  padding: 6px 16px;
+  font-size: 14px;
+}
+button.secondary:hover { background: var(--accent-soft); }
+.clip-bar .link:hover { color: var(--accent); text-decoration: underline; }

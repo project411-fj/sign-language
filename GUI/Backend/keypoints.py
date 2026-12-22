@@ -1,16 +1,3 @@
-"""手語員片段 (已裁成 640×640) 逐格抽關鍵點，組成 (格數, 292) 的序列。
-
-做法跟訓練資料相同 (Data Preparation/Phase4-Keypoint/keypoint_workers.py + 03keypoint_combine.py)，
-那邊的特徵改了，這裡也要跟著改，否則模型看到的輸入會和訓練時不一樣。
-
-每格 292 維：
-    0:128    手 (左手 0:63、右手 63:126，各 21 點 x,y,z，以手腕為原點；126/127 左右手是否偵測到)
-    128:156  身體 9 點 (x, y, 信心值)，x、y 除以畫面寬高；155 是否偵測到身體
-    156:208  52 個表情分數
-    208:288  嘴唇 40 點 (x, y)，以嘴角中點為原點、除以兩眼外眼角距離
-    288:291  頭部轉向 (pitch, yaw, roll)
-    291      是否偵測到臉
-"""
 import os
 
 os.environ["GLOG_minloglevel"] = "3"
@@ -25,11 +12,10 @@ import mediapipe as mp
 import numpy as np
 from ultralytics import YOLO
 
-# ========== 路徑 / 設定 ==========
-MODELS = Path(__file__).resolve().parents[2] / "Data Preparation" / "models"
-HAND_MODEL = MODELS / "mediapipe_models" / "hand_landmarker.task"
-FACE_MODEL = MODELS / "mediapipe_models" / "face_landmarker.task"
-POSE_MODEL = next((Path(__file__).resolve().parent / "models" / "pose").glob("*.pt"))   # 目錄裡唯一的 YOLO pose .pt
+MODELS = Path(__file__).resolve().parent / "models"
+HAND_MODEL = MODELS / "mediapipe" / "hand_landmarker.task"    # 跟 Data Preparation/models/mediapipe_models 裡的相同
+FACE_MODEL = MODELS / "mediapipe" / "face_landmarker.task"
+POSE_MODEL = next((MODELS / "pose").glob("*.pt"))   # 目錄裡唯一的 YOLO pose .pt
 
 YOLO_DEVICE = "0"          # GPU 編號，或 "cpu"
 USE_HALF = True
@@ -61,7 +47,6 @@ pose_model = YOLO(str(POSE_MODEL))
 POSE_LOCK = threading.Lock()
 
 
-# ======================================================================== 手
 def hand_frame(result):
     hands = np.zeros((2, 21, 3), dtype=np.float32)
     present = np.zeros(2, dtype=np.float32)
@@ -77,7 +62,6 @@ def hand_frame(result):
     return np.concatenate([hands.reshape(-1), present])
 
 
-# ======================================================================== 臉
 def head_angles(matrix):
     rot = np.asarray(matrix, dtype=np.float64)[:3, :3]
     rot = rot / (np.linalg.norm(rot, axis=0, keepdims=True) + 1e-9)
@@ -103,7 +87,6 @@ def face_frame(result, width, height):
     return output
 
 
-# ======================================================================== 身體
 def pose_frame(result, width, height, previous_center):
     output = np.zeros(POSE_DIM, dtype=np.float32)
     if result.boxes is None or result.keypoints is None or len(result.boxes) == 0:
@@ -141,7 +124,6 @@ def pose_batch(frames, width, height, previous_center):
     return out, previous_center
 
 
-# ======================================================================== 一段片段
 def extract_clip(frames, fps, on_frame=None):
     """一段手語員片段 (已經裁成 640×640 的 BGR 格) → (格數, 292) float32；沒有任何格就回傳 None。
 

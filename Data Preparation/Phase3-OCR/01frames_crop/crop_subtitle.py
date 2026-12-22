@@ -1,43 +1,3 @@
-"""把每一格畫面的「字幕」裁下來 (不含標題、人名)，給 02EasOCR/01EasOCR.py 逐格 OCR。
-功能和 crop_text.py 相同，給字幕位置不固定的 part (13 之後) 用；裁好之後的流程和 part 1~12 完全一樣：
-    crop_subtitle.py → 02EasOCR/01EasOCR.py → 02merge_frames.py → 03smooth_merged.py → 04pick_frames.py
-    → 03Gemini_OCR/01gemini_ocr_batch.py → 02merge_frames.py → 03merge_frames.py → Phase5 OCR/
-
-crop_text.py 用固定的位置 (畫面下方 80.5%~88%) 裁字幕；part 13 以後字幕的位置會變 (主播畫面一行字幕、
-新聞畫面兩行字幕)，畫面下方還有標題和人名，所以先找出字幕在哪裡，再裁切。
-
-分辨字幕的方法：看「更新頻率」
-    1. 每 SAMPLE_SEC 秒 OCR 一格畫面下方的文字 (subtitle_ocr.py 的 read_band / lines_of)
-    2. 依文字所在的高度分成幾「列」(整支影片所有片段一起分)；每一列的文字依時間接成一段一段 (一段 = 同一句文字)
-    3. 「換一句」= 前一段一結束就接著另一段不同的文字 (中間沒有空白)
-           字幕  幾秒就換一句，而且一句接一句                  → 換得最快
-           標題  同一段文字停留十幾到幾十秒                    → 換得慢
-           人名  出現幾秒就消失，不會接著換成另一段文字          → 幾乎不換
-    4. 同一個高度在不同版面的角色不一樣 (主播畫面的字幕列，在新聞畫面可能是人名；主播畫面的標題列，
-       在新聞畫面可能是第一行字幕)，所以每一段文字都和「同一段時間」的其他列比：
-           這段文字前後 LOCAL_SEC 秒內，換句次數最多的那一列 = 字幕列，這段文字在字幕列裡 → 字幕
-           不在字幕列裡，但出現和消失的時間都跟字幕列的某一句一樣 (前後差不到 SYNC_SEC 秒) → 兩行字幕的另一行
-           (標題、人名會跨過好幾句字幕，不會剛好對齊同一句)
-           附近都沒有換句 (< MIN_SWITCHES 次，例如很短的片段)：改看整支影片的統計，這一列每分鐘換 >= SUB_MIN_RATE 句、
-           而且 >= 最快那一列的 SUB_REL_RATE 倍才算字幕
-    5. 停留 >= STILL_SEC 秒的文字一定不是字幕
-    判斷錯的影片可以在 SUBTITLE_ROWS 手動指定字幕的高度範圍 (指定之後只看高度)。
-然後每句字幕的框 = 這句字幕在各格裡的文字框聯集，每個片段裁一個固定大小的區域 (所有字幕框的聯集，
-01EasOCR 一次送一批，圖要一樣大)。裁切區域整個保留，只把取樣 OCR 判成標題、人名的框塗黑 (當時的字幕框
-左右放寬到整個裁切區域，和標題框重疊的地方以字幕為準)：取樣 OCR 漏掉的字幕 (例如字認錯、信心值低) 也不會被塗黑，
-01EasOCR 逐格 OCR 時還讀得到。
-
-輸入：Data Preparation/videos/part_videos/<part>/<n>/<start>_<end>.mp4 (也讀 <n>/<範圍>/<start>_<end>.mp4)
-輸出：01frames_crop/<part>/<n>/<start>_<end>_frames.mp4   裁好的每一格存成一支影片 (第 k 格 = crop_text.py 的 frame_00000k.jpg)
-          02EasOCR/01EasOCR.py 和 04pick_frames.py 讀得懂 <start>_<end>_frames.mp4。
-      01frames_crop/subtitle_boxes/<part>/<n>/<start>_<end>.json        找到的字幕框 (03Gemini_OCR/04filter_check.py 也會讀)
-      01frames_crop/subtitle_boxes/<part>/<n>/<start>_<end>.lines.json  每格 OCR 到的文字行 (改了分辨字幕的參數重跑時不用再 OCR)
-      01frames_crop/subtitle_boxes/<part>/<n>/_rows.json、_rows.png    每一列的高度、換句頻率、是不是字幕 (檢查用)
-          _rows.png：橫軸是時間 (片段依序接起來)，縱軸是畫面高度；綠點 = 字幕、紅點 = 標題 / 人名 / 其他
-
-執行後輸入 part：「13」、「13,14」或「all」。從 repo 根目錄執行 (和 crop_text.py 一樣)。
-已經用目前的方法做完的片段會跳過；舊方法 (依字的大小分標題) 裁的片段會重做 (要重新 OCR 一次)。
-"""
 import json
 import re
 import subprocess
@@ -55,7 +15,6 @@ import subtitle_ocr as so   # noqa: E402  讀字幕條、OCR、合併字幕的�
 
 OLD_MIN_CONF = so.MIN_CONF   # 沒記錄門檻的舊 .lines.json 是用這個值做的
 
-# ========== 設定 ==========
 INPUT_ROOT = Path("Data Preparation") / "videos" / "part_videos"
 OUTPUT_ROOT = Path("Data Preparation") / "Phase3-OCR" / "01frames_crop"   # <part>/<n>/<start>_<end>_frames.mp4
 BOX_ROOT = OUTPUT_ROOT / "subtitle_boxes"                                  # <part>/<n>/<start>_<end>.json
@@ -78,7 +37,6 @@ OCR_MIN_CONF = 0.1   # 取樣 OCR 的信心值門檻 (subtitle_ocr.py 是 0.3)�
 HIDE_INSET_Y = 4     # 塗黑標題、人名的框上下各內縮幾個像素 (字幕條畫面的像素)：EasyOCR 的框比字大，
                      # 和上下相鄰的字幕框會重疊幾個像素，內縮才不會塗到沒偵測到的字幕
 
-# ---- 分辨字幕 (更新頻率)
 METHOD = "rate-v3"   # 改了分辨方法時換掉這個名字，已經裁好的片段就會重做 (改下面的參數也會自動重做)
                      # v3：保留字幕所在的整個裁切區域，只塗黑標題、人名 (v2 是只留偵測到的字幕框，其他塗黑)
 ROW_BIN = 0.004      # 分列：文字行的中心高度 (佔畫面高度) 先依這個間隔統計
@@ -97,7 +55,6 @@ SUBTITLE_ROWS = {}   # 自動判斷錯時手動指定：{"<part>/<n>": [(上, �
 SAVE_PLOT = True     # 每支影片畫一張 _rows.png
 
 
-# ---------------------------------------------------------------- 1. OCR 每一格畫面下方的文字
 def band_geometry(w, h):
     """subtitle_ocr.read_band 讀的字幕條在原畫面的位置和縮放比例 (算法和 read_band 相同)。"""
     y1, y2 = int(h * so.TOP) // 2 * 2, min(h, (int(h * so.BOTTOM) + 1) // 2 * 2)
@@ -134,7 +91,6 @@ def sample_lines(reader, video):
             "min_conf": OCR_MIN_CONF, "times": times, "samples": samples}
 
 
-# ---------------------------------------------------------------- 2. 依更新頻率找出字幕列
 def find_rows(caches):
     """所有片段的文字行依中心高度分列 → [{"lo", "hi", "y"}, ...] (由上到下)"""
     ys = np.array([l["y"] for c in caches for ls in c["samples"] for l in ls])
@@ -306,7 +262,6 @@ def describe(rows):
     return "；".join(parts) or "沒有文字"
 
 
-# ---------------------------------------------------------------- 3. 每句字幕的框
 def build_info(cache):
     """(classify_rows 標好 title 的) cache → {"fps", "width", "height", "subs": [{"start", "end", "text", "box"}]}
     box 是原畫面像素。"""
@@ -375,7 +330,6 @@ def build_info(cache):
     return {"fps": cache["fps"], "width": w, "height": h, "subs": out, "hides": hides}
 
 
-# ---------------------------------------------------------------- 2. 裁切每一格
 def read_frames(video, codec, w, h, region):
     """依序產生裁切 (和放大) 後的每一格 NV12 畫面 (高 oh*3/2：前 oh 列是 Y，後 oh/2 列是交錯的 UV)。
     用 NV12 而不是 BGR：顯卡解出來就是 NV12，NVENC 也直接吃 NV12，省掉兩次在 CPU 上的色彩轉換。
@@ -501,7 +455,6 @@ def encode_frames(video, info, out_path, codec_args):
     return n
 
 
-# ---------------------------------------------------------------- 主程式
 def load_json(path):
     try:
         return json.loads(path.read_text(encoding="utf-8"))

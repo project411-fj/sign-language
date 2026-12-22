@@ -1,21 +1,3 @@
-"""依 02intervals 的區間剪片段，同時輸出「全幅片段」和「裁好的手語員片段」(用 NVIDIA 顯卡解碼、編碼)。
-
-    02intervals/<part>/<n>_frames.txt + source_videos/<part>/<n>.mp4
-        → part_videos/<part>/<n>/<start>_<end>.mp4                    全幅，跟 03clipV2.py 一樣
-        → keypoint_videos/<part>/<n>/<start>_<end>_upper_body.mp4     依範圍裁出手語員，640×640
-                                                                     (跟 Phase4 STT/01cropV2.py 的輸出相同，可以直接跑 02keypoint_*.py)
-
-.txt 每一行可以是兩種格式 (同一個檔案裡可以混用)：
-    「起始格 結束格 範圍」 (02signer_track.py 的輸出) → 全幅 + 裁切兩個都輸出
-    「起始格 結束格」      (02style.py 的輸出)        → 只輸出全幅 (沒有範圍可以裁；手語員請用 Phase4 OCR/01cropV2.py 找)
-範圍 = 手語員的 TOP_BOTTOM_LEFT_RIGHT (佔畫面高 / 寬的比例，例如 0.00_0.92_0.00_0.34)。
-兩個輸出都直接從原影片的同一段時間剪，格數相同 (裁切版不是從全幅片段再轉一次，畫質不會多損失一次)。
-
-每支影片會寫一個 part_videos/<part>/<n>/crop_boxes.csv (片段, 範圍)，記錄每個片段用哪個範圍裁切；
-Phase5 STT/ 的程式靠這個檔 (或範圍資料夾) 判斷這個 part 是 STT 路徑。
-
-其他：已經剪好的片段跳過 (SKIP_EXISTING)；先寫成 .tmp.mp4 再改名；一個片段失敗不影響其他片段，最後列出失敗的片段。
-"""
 import csv
 import re
 import subprocess
@@ -26,7 +8,6 @@ from queue import Queue
 
 from tqdm import tqdm
 
-# ========== 設定 ==========
 BASE = Path(__file__).resolve().parent
 INTERVAL_DIR = BASE / "02intervals"
 VIDEO_DIR = BASE.parent / "videos" / "source_videos"       # Data Preparation/videos/source_videos
@@ -46,7 +27,7 @@ OUTPUT_SIZE = 640
 PAD_TO_SQUARE = True   # True：等比例縮放到最長邊 640 後補黑邊成 640×640；False：只縮放不補邊
 
 GPU = True           # True：解碼、裁切、縮放、編碼都在 NVIDIA 顯卡上 (裁切版補黑邊在 CPU)；False：全部用 CPU
-GPU_FULL_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4"]                                     # 全幅 (跟 03clipV2.py 相同)
+GPU_FULL_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4"]                                     # 全幅
 GPU_CROP_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]   # 裁切版 (跟 01cropV2.py 相同)
 CPU_FULL_ARGS = ["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]
 CPU_CROP_ARGS = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
@@ -55,7 +36,6 @@ BOX_RE = re.compile(r"\d+(\.\d+)?(_\d+(\.\d+)?){3}")
 BOX_LOG = "crop_boxes.csv"
 
 
-# ---------------------------------------------------------------- 影片資訊
 def video_info(path):
     """(編碼格式, 寬, 高, fps 精確分數)。"""
     out = subprocess.run(
@@ -69,7 +49,6 @@ def video_info(path):
     return codec, int(w), int(h), Fraction(rate)
 
 
-# ---------------------------------------------------------------- 讀區間
 def read_intervals(txt):
     """02intervals 的 .txt → [(起, 迄, 範圍或 None), ...]；兩欄、三欄都可以。"""
     out = []
@@ -101,9 +80,20 @@ def crop_output(num, n, s, e):
     return KEYPOINT_OUTPUT / num / n / f"{s:06d}_{e:06d}_upper_body.mp4"
 
 
+def logged_boxes(num, n):
+    """crop_boxes.csv 的紀錄 → {"<start>_<end>": 範圍}"""
+    path = OUTPUT / num / n / BOX_LOG
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return {r["clip"]: r["box"] for r in csv.DictReader(f)}
+
+
 def todo_of(num, n, s, e, box):
     """這個區間還要做哪些輸出：{"full", "crop"} 的子集合。"""
     need = set()
+    if box is not None and logged_boxes(num, n).get(f"{s:06d}_{e:06d}", box) != box:
+        need.add("crop")          # 以前用別的範圍裁的，要重裁
     if not (SKIP_EXISTING and full_output(num, n, s, e).exists()):
         need.add("full")
     if box is not None and not (SKIP_EXISTING and crop_output(num, n, s, e).exists()):
@@ -111,9 +101,8 @@ def todo_of(num, n, s, e, box):
     return need
 
 
-# ---------------------------------------------------------------- ffmpeg 指令
 def full_command(src, t0, duration, out):
-    """全幅片段 (跟 03clipV2.py 相同)。"""
+    """全幅片段。"""
     hw = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"] if GPU else []
     return [FFMPEG, "-nostdin", "-y", "-loglevel", "error", *hw,
             "-ss", f"{float(t0):.6f}", "-i", str(src), "-t", f"{float(duration):.6f}",
@@ -165,10 +154,7 @@ def run(cmd, output):
 def update_box_log(num, n, intervals):
     """part_videos/<part>/<n>/crop_boxes.csv：每個片段用哪個範圍裁切 (保留舊的紀錄，同一個片段以這次為準)。"""
     path = OUTPUT / num / n / BOX_LOG
-    rows = {}
-    if path.exists():
-        with path.open(encoding="utf-8-sig", newline="") as f:
-            rows = {r["clip"]: r["box"] for r in csv.DictReader(f)}
+    rows = logged_boxes(num, n)
     for s, e, box in intervals:
         if box is not None:
             rows[f"{s:06d}_{e:06d}"] = box
@@ -180,7 +166,6 @@ def update_box_log(num, n, intervals):
             writer.writerows(sorted(rows.items()))
 
 
-# ---------------------------------------------------------------- 剪一支影片
 def cut_video(num, n, intervals, q):
     """剪一支影片的所有片段，透過 q 通知主程式：開始 (片段數)、每剪完一段、結束。回傳失敗的片段。"""
     key = f"{num}/{n}"            # 一次跑多個 part 時，不同 part 的影片編號會重複
