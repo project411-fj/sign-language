@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+python-multipart
+opencv-python
+numpy
+mediapipe
+ultralytics
+torch
+scipy
+anthropic
+google-genai
